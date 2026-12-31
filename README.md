@@ -1,27 +1,30 @@
 # peechy
 
-A small desktop UI library in pure Rust. Say "pea-chee".
+A small desktop UI library in Rust. Say "pea-chee". [Bahasa Indonesia](README.id.md)
 
-This is an early sample to try out the idea. It is not finished, not published,
-and everything in it can still change.
+![The demo in the pixel theme](docs/demo.png)
 
-It draws on the CPU, without a web view and without a GPU. The parts it does not
-make itself are the window (winit), the shaping of text (parley) and the link to
-screen readers (accesskit).
+It is an early version. It is not on crates.io yet, and the API still changes.
+
+- Draws on the CPU. No web view, no GPU.
+- Buttons, switches, lists, a text field, a progress bar and its own title bar.
+- Works with the keyboard and gives screen readers a description of the window.
+- Colours, sizes and fonts are in a theme. [The same demo in another theme](docs/plain.png).
+- Screens can be tested without opening a window.
+
+winit opens the window, parley shapes the text and accesskit talks to screen
+readers.
 
 ## Try it
 
 ```
 cargo run --release --example demo
 cargo run --release --example demo -- --plain
-cargo run --release --example demo -- --pictures some-folder
 ```
 
-The first opens a pretended settings screen. Nothing is sent, and all names in
-it are made up. The second shows the same screen in another theme. The third
-draws the screen to PNG files without a window.
+The demo looks like the settings of srsendd. It sends nothing.
 
-## How an app looks
+## Example
 
 ```rust
 let mut sound = true;
@@ -35,27 +38,10 @@ peechy::run(window, peechy::Theme::pixel(), move |ui| {
 })
 ```
 
-The app owns its state. The library calls one function of the app for every
-event and for every picture, and that function names its widgets from top to
-bottom. The library only remembers the focus, the pointer, how far things are
-scrolled, and the cursor in a text field.
-
-All colours, sizes and fonts are in `Theme`.
-
-## Tests
-
-```
-cargo test
-```
-
-`Headless` runs a screen without a window. The tests use it to send clicks and
-keys, and to read what a screen reader would get.
-
-## Fonts
-
-The pixel theme uses JetBrains Mono, under the SIL Open Font License 1.1. The
-text of that license is in [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
+Your app keeps its own state. peechy only remembers the focus, the scroll
+position and the text cursor.
 
 ## License
 
-Not chosen yet.
+Not chosen yet. The font, JetBrains Mono, is under the
+[SIL Open Font License 1.1](assets/fonts/OFL.txt).
