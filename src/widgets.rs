@@ -15,9 +15,13 @@ pub struct TitleBar<'a> {
 }
 
 /// A line of a list.
+#[derive(Default)]
 pub struct Item<'a> {
     pub text: &'a str,
+    /// At the right, may be empty.
     pub detail: &'a str,
+    /// A small picture before the text.
+    pub image: Option<&'a Image>,
 }
 
 type Outside = (Rect, Rect, Option<usize>);
@@ -154,7 +158,7 @@ impl Ui {
         let view = self.take(self.area.h);
         let id = self.id("scroll", name);
         let node = self.node(Role::ScrollView, name, view);
-        let outside = self.begin_region(id, view);
+        let outside = self.begin_region(id, view, FADE);
         self.open_node(id, node);
         let top = view.y + pad * 0.75 - self.scroll_of(id);
         // Room for the scroll bar, also when there is none.
@@ -168,23 +172,24 @@ impl Ui {
     }
 
     /// Everything until `end_region` is cut off at `view`.
-    fn begin_region(&mut self, id: Id, view: Rect) -> Outside {
+    /// With `FADE` as the edge, the bottom fades when there is more.
+    pub(crate) fn begin_region(&mut self, id: Id, view: Rect, edge: f32) -> Outside {
         let outside = (self.area, self.clip, self.region);
         let live = self.live();
-        self.regions.push(Region { id, view, content: 0.0, parent: self.region, live });
+        self.regions.push(Region { id, view, content: 0.0, parent: self.region, live, edge });
         self.region = Some(self.regions.len() - 1);
         self.set_clip(self.clip.intersect(view));
         outside
     }
 
-    fn end_region(&mut self, outside: Outside, content: f32) {
+    pub(crate) fn end_region(&mut self, outside: Outside, content: f32) {
         let Some(i) = self.region else { return };
         self.regions[i].content = content;
         let (id, v) = (self.regions[i].id, self.regions[i].view);
         let max = (content - v.h).max(0.0);
         let y = self.scroll_of(id).min(max);
         if max > 0.5 {
-            if y < max - 0.5 {
+            if y < max - 0.5 && self.regions[i].edge == FADE {
                 let h = FADE.min(v.h / 3.0);
                 self.paint.fade(Rect::new(v.x, v.bottom() - h, v.w, h), self.behind);
             }
@@ -265,7 +270,7 @@ impl Ui {
             node.set_description(text);
         }
         let stops = self.order.len();
-        let area = self.begin_region(id, r);
+        let area = self.begin_region(id, r, FADE);
         self.open_node(id, node);
         let pad = t.padding.min(w / 8.0);
         let start = r.y - self.scroll_of(id);
@@ -521,8 +526,10 @@ impl Ui {
         } else {
             node.add_action(Action::Focus);
         }
-        let outside = self.begin_region(id, view);
+        let outside = self.begin_region(id, view, FADE);
         self.open_node(id, node);
+        // With a picture in one line, all texts begin at the same place.
+        let picture = if items.iter().any(|i| i.image.is_some()) { line - 12.0 } else { 0.0 };
         // Only what is in view, so a long list costs the same as a short one.
         let y = self.scroll_of(id).min((content - h).max(0.0));
         let first = (y / line) as usize;
@@ -533,7 +540,9 @@ impl Ui {
             let r = Rect::new(view.x, view.y + line * i as f32 - y, view.w, line);
             let row = self.id("item", &i.to_string());
             self.spot(row, r, Some(id), Pointer::Hand);
-            if self.activated(row) {
+            // A context menu is about the line under the pointer.
+            let menu = matches!(self.event, Some(Event::Menu)) && self.live() && self.hover == Some(row);
+            if menu || self.activated(row) {
                 *chosen = Some(i);
             }
             let on = *chosen == Some(i);
@@ -546,7 +555,15 @@ impl Ui {
             if on {
                 self.paint.fill(Rect::new(r.x, r.y, 3.0, r.h), t.accent);
             }
-            let inner = Rect::new(r.x + 14.0, r.y, (r.w - 32.0).max(0.0), r.h);
+            let mut inner = Rect::new(r.x + 14.0, r.y, (r.w - 32.0).max(0.0), r.h);
+            if picture > 0.0 {
+                if let Some(image) = item.image {
+                    let place = Rect::new(inner.x, r.y + 6.5, picture, picture);
+                    self.paint.image(image, image.fit(place));
+                }
+                inner.x += picture + 12.0;
+                inner.w = (inner.w - picture - 12.0).max(0.0);
+            }
             let small = Style::new(t.small_size, t.dim).align(Align::Right);
             let w = self.paint.text_width(item.detail, small).ceil();
             self.paint.text(item.detail, inner, small);
@@ -571,6 +588,38 @@ impl Ui {
         self.paint.round(view, t.radius, Some(1.0), t.line);
         self.ring(id, view);
         *chosen != before
+    }
+
+    /// A picture, at most `h` points high and never larger than it is. `text`
+    /// tells a screen reader what is in it. Empty when it is only decoration.
+    pub fn image(&mut self, image: &Image, text: &str, h: f32) {
+        let (w, most) = (self.area.w.min(image.size().0 as f32), h.min(image.size().1 as f32));
+        let place = image.fit(Rect::new(self.area.x, self.area.y, w.max(1.0), most.max(1.0)));
+        let r = Rect { x: self.area.x, w: place.w, ..self.take(place.h) };
+        self.paint.image(image, r);
+        self.picture_node(text, r);
+    }
+
+    /// A code to scan, such as a QR code, `size` points wide with its border.
+    /// `cells` has the rows of a square one after another, true for dark. Do
+    /// not put a secret that is in the code into `text`.
+    pub fn code(&mut self, cells: &[bool], text: &str, size: f32) {
+        let side = cells.len().isqrt();
+        if side == 0 || side * side != cells.len() {
+            return;
+        }
+        let size = size.min(self.area.w).max(1.0);
+        let r = Rect { w: size, ..self.take(size) };
+        self.paint.squares(cells, side, r);
+        self.picture_node(text, r);
+    }
+
+    fn picture_node(&mut self, text: &str, r: Rect) {
+        if !text.is_empty() {
+            let id = self.id("image", text);
+            let node = self.widget(Role::Image, text, r, &[]);
+            self.add_node(id, node);
+        }
     }
 
     /// `value` goes from 0 to 1.

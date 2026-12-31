@@ -39,13 +39,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: .github/window.ps1
-      - name: Open the window
+      - name: Use the window
         if: runner.os == 'macOS'
         run: |
           mkdir -p shots
           target/release/examples/demo & demo=$!
           sleep 6
           screencapture -x shots/open.png || echo "no picture"
+          swift .github/window.swift "$demo"
+          screencapture -x shots/menu.png || echo "no picture"
           kill -0 "$demo"
           kill "$demo"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

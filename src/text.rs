@@ -7,7 +7,7 @@ use skrifa::{
     instance::{LocationRef, NormalizedCoord, Size},
     outline::{DrawSettings, HintingInstance, OutlinePen, SmoothMode, Target},
 };
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, ops::Range, rc::Rc};
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -130,24 +130,44 @@ impl Text {
         l
     }
 
-    /// Calls `put` with every glyph and the pixel it belongs at.
+    /// Calls `put` with every glyph and the pixel it belongs at. Lines
+    /// outside of `rows` are left out.
     pub fn glyphs(
         &mut self,
         layout: &Layout<()>,
+        text: &str,
         x: f32,
         y: f32,
+        rows: Range<f32>,
         mut put: impl FnMut(Rc<Coverage>, i32, i32),
     ) {
         if self.glyphs.len() > 5000 {
             self.glyphs.clear();
         }
         for line in layout.lines() {
+            // Accents can be higher than their line.
+            let m = line.metrics();
+            let room = m.line_height;
+            if y + m.block_max_coord + room < rows.start || y + m.block_min_coord - room > rows.end {
+                continue;
+            }
+            // Fonts have no picture of a tab, and would show a box.
+            let tabs: Vec<f32> = line
+                .runs()
+                .filter(|r| text.get(r.text_range()).is_some_and(|t| t.contains('\t')))
+                .flat_map(|r| r.clusters())
+                .filter(|c| text.get(c.text_range()) == Some("\t"))
+                .filter_map(|c| c.visual_offset())
+                .collect();
             for item in line.items() {
                 let parley::PositionedLayoutItem::GlyphRun(glyphs) = item else { continue };
                 let run = glyphs.run();
                 let coords: Vec<_> =
                     run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect();
                 for g in glyphs.positioned_glyphs() {
+                    if g.id == 0 && tabs.iter().any(|t| (t - g.x).abs() < 0.5) {
+                        continue;
+                    }
                     let left = ((x + g.x) * STEPS).round();
                     let part = left.rem_euclid(STEPS);
                     let font = run.font();

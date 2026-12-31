@@ -1,12 +1,16 @@
 //! The screen of the demo. All names, files and speeds are made up, and
 //! nothing is sent.
 
-use peechy::{Align, Image, Item, Painter, Rect, Style, Theme, TitleBar, Ui, Waker};
+use peechy::{Align, Image, Item, MenuItem, Painter, Rect, Style, Theme, TitleBar, Ui, Waker};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 const GOLD: u32 = 0xd4b483;
+
+/// What the code on "Terima" says. Never a link that works.
+pub const CODE: &str = "Ini hanya contoh dari peechy, bukan link.";
+
 /// A pretended transfer in its own thread. It only counts.
 pub struct Sending {
     /// From 0 to 1000.
@@ -62,6 +66,9 @@ pub struct App {
     /// The question before the window closes.
     pub leaving: bool,
     pub status: &'static str,
+    pub message: String,
+    photos: Vec<Image>,
+    code: Vec<bool>,
     logo: Image,
     parcel: Image,
 }
@@ -91,6 +98,11 @@ impl App {
             sent: 0.0,
             leaving: false,
             status: "Belum ada yang dikirim.",
+            message: "Alamat kantornya di Jalan Melati 12.\nMasuk dari pintu samping.".into(),
+            photos: (0..4).filter_map(photo).collect(),
+            code: qrcode::QrCode::new(CODE)
+                .map(|c| c.into_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect())
+                .unwrap_or_default(),
             logo: Image::from_png(include_bytes!("logo.png")).expect("logo.png"),
             parcel: Image::from_png(include_bytes!("parcel.png")).expect("parcel.png"),
         }
@@ -118,10 +130,11 @@ impl App {
             self.files.push((name.to_string_lossy().into_owned(), "baru".into()));
         }
 
-        if self.menu == 3 {
-            ui.scroll("Pengaturan", |ui| self.settings(ui));
-        } else {
-            ui.scroll("Contoh", |ui| ui.text("Layar ini belum ada di contoh. Buka Pengaturan."));
+        match self.menu {
+            0 => ui.scroll("Kirim", |ui| self.send(ui)),
+            1 => ui.scroll("Terima", |ui| self.receive(ui)),
+            3 => ui.scroll("Pengaturan", |ui| self.settings(ui)),
+            _ => ui.scroll("Contoh", |ui| ui.text("Layar ini belum ada di contoh.")),
         }
         if ui.files_over() {
             drop_here(ui);
@@ -151,6 +164,56 @@ impl App {
         self.leaving = !(stay || escape);
     }
 
+    fn send(&mut self, ui: &mut Ui) {
+        ui.text_area("Teks", &mut self.message, "Tulis atau tempel teks di sini", 120.0);
+        ui.space(12.0);
+        if ui.enabled(!self.message.is_empty(), |ui| ui.button("Kosongkan")) {
+            self.message.clear();
+        }
+        ui.tooltip("Menghapus semua teks di atas. File di bawah tetap ada.");
+        ui.space(18.0);
+
+        ui.heading("File yang akan dikirim");
+        ui.space(4.0);
+        // By its name, so that a file keeps its photo.
+        let photo = |name: &str| self.photos.get(name.bytes().map(usize::from).sum::<usize>() % 4);
+        let items: Vec<Item> =
+            self.files.iter().map(|(text, detail)| Item { text, detail, image: photo(text) }).collect();
+        ui.list("File yang akan dikirim", 184.0, &items, &mut self.chosen);
+        let line = |text, enabled| MenuItem { text, enabled };
+        let menu = [
+            line("Buka", false),
+            line("Taruh paling atas", self.chosen.is_some_and(|i| i > 0)),
+            line("Hapus dari daftar", self.chosen.is_some()),
+        ];
+        match (ui.context_menu(&menu), self.chosen) {
+            (Some(1), Some(i)) => {
+                self.files[..=i].rotate_right(1);
+                self.chosen = Some(0);
+            }
+            (Some(2), Some(i)) => {
+                self.files.remove(i);
+                self.chosen = None;
+            }
+            _ => {}
+        }
+        if let Some((image, file)) =
+            self.chosen.and_then(|i| self.files.get(i)).and_then(|f| Some((photo(&f.0)?, f)))
+        {
+            ui.space(18.0);
+            ui.image(image, &format!("Pratinjau {}", file.0), 200.0);
+        }
+    }
+
+    fn receive(&mut self, ui: &mut Ui) {
+        ui.heading("Siap menerima");
+        ui.text(&format!("Terlihat sebagai {}. Jendela ini boleh ditutup.", self.name));
+        ui.space(18.0);
+        ui.code(&self.code, "Kode QR contoh", 248.0);
+        ui.space(18.0);
+        ui.text("Kode ini hanya contoh, tidak membuka apa pun.");
+    }
+
     fn settings(&mut self, ui: &mut Ui) {
         ui.heading("Umum");
         if ui.choice("Bahasa", if self.english { "English" } else { "Indonesia" }) {
@@ -175,7 +238,8 @@ impl App {
 
         ui.heading("File yang akan dikirim");
         ui.space(4.0);
-        let items: Vec<Item> = self.files.iter().map(|(text, detail)| Item { text, detail }).collect();
+        let items: Vec<Item> =
+            self.files.iter().map(|(text, detail)| Item { text, detail, ..Default::default() }).collect();
         ui.list("File yang akan dikirim", 184.0, &items, &mut self.chosen);
         self.transfer(ui);
     }
@@ -203,6 +267,27 @@ impl App {
         ui.space(16.0);
         ui.text(self.status);
     }
+}
+
+/// A made-up photo: a sun above the sea, a little different for every `n`.
+fn photo(n: u32) -> Option<Image> {
+    let (w, h) = (640u32, 400u32);
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (x as f32 - 140.0 - 110.0 * n as f32, y as f32 - 130.0);
+            let deep = y as f32 / h as f32;
+            let wave = ((x as f32 / 23.0 + n as f32).sin() * 6.0 + y as f32 / 9.0).sin();
+            let c = match () {
+                () if y > 230 => [20.0 + 20.0 * wave, 90.0 + 25.0 * wave, 150.0 - 60.0 * deep],
+                () if dx.hypot(dy) < 60.0 => [255.0, 225.0, 150.0],
+                () => [120.0 + 160.0 * deep, 110.0 + 90.0 * deep, 190.0 - 30.0 * n as f32],
+            };
+            data.extend(c.map(|v| v as u8));
+            data.push(255);
+        }
+    }
+    Image::from_rgba(w, h, &data)
 }
 
 /// The parcel on its way, with the part behind it in gold.

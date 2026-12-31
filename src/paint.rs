@@ -1,15 +1,96 @@
 use crate::text::{Coverage, Text};
 use crate::{Align, Color, Rect, Style, Theme};
 use parley::Layout;
-use tiny_skia::{PathBuilder, Pixmap, PremultipliedColorU8, Stroke};
+use std::cell::RefCell;
+use tiny_skia::{ColorU8, PathBuilder, Pixmap, PremultipliedColorU8, Stroke};
 
-/// A picture from a PNG file. Drawn with hard pixels.
-pub struct Image(Pixmap);
+/// A picture. The app reads and decodes the file.
+pub struct Image {
+    pixels: Pixmap,
+    /// Sizes it was drawn in lately. None for a picture with hard pixels.
+    sizes: Option<RefCell<Vec<Pixmap>>>,
+}
+
+/// So many sizes of a picture are kept.
+const SIZES: usize = 3;
 
 impl Image {
+    /// A small drawing. It keeps its hard pixels in every size.
     pub fn from_png(data: &[u8]) -> Option<Self> {
-        Pixmap::decode_png(data).ok().map(Self)
+        Pixmap::decode_png(data).ok().map(|pixels| Self { pixels, sizes: None })
     }
+
+    /// A photo of `w` by `h` pixels, with 4 bytes for each: red, green, blue
+    /// and alpha. It is made smaller smoothly, once for every size. A photo of
+    /// many megapixels is better made smaller by the app, in a thread.
+    pub fn from_rgba(w: u32, h: u32, data: &[u8]) -> Option<Self> {
+        let mut pixels = Pixmap::new(w, h)?;
+        if data.len() != pixels.data().len() {
+            return None;
+        }
+        for (to, c) in pixels.pixels_mut().iter_mut().zip(data.as_chunks::<4>().0) {
+            *to = ColorU8::from_rgba(c[0], c[1], c[2], c[3]).premultiply();
+        }
+        Some(Self { pixels, sizes: Some(RefCell::default()) })
+    }
+
+    /// Width and height in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.pixels.width(), self.pixels.height())
+    }
+
+    /// The largest place in the middle of `r` with the same shape.
+    pub(crate) fn fit(&self, r: Rect) -> Rect {
+        let (w, h) = (self.pixels.width() as f32, self.pixels.height() as f32);
+        let k = (r.w / w).min(r.h / h).max(0.0);
+        Rect::new(r.x + (r.w - w * k) / 2.0, r.y + (r.h - h * k) / 2.0, w * k, h * k)
+    }
+}
+
+/// Every new pixel is the average of the part it covers. First the rows and
+/// then the columns, so that a large picture costs little.
+fn shrink(from: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
+    let mut new = Pixmap::new(w, h)?;
+    let (old_w, old_h) = (from.width() as usize, from.height() as usize);
+    let (w, h) = (w as usize, h as usize);
+    // Which old pixels are in a new one, and how much of each.
+    let parts = |i: usize, old: usize, new: usize| {
+        let step = old as f32 / new as f32;
+        let (a, b) = (i as f32 * step, ((i + 1) as f32 * step).min(old as f32));
+        (a as usize..(b.ceil() as usize).min(old))
+            .map(move |j| (j, (b.min(j as f32 + 1.0) - a.max(j as f32)).max(0.0) / (b - a)))
+    };
+    let columns: Vec<Vec<_>> = (0..w).map(|x| parts(x, old_w, w).collect()).collect();
+    let mut row = vec![[0f32; 4]; w];
+    let mut sums = vec![[0f32; 4]; w];
+    let mut done = usize::MAX;
+    for (y, to) in new.data_mut().chunks_exact_mut(w * 4).enumerate() {
+        sums.fill([0.0; 4]);
+        for (j, part) in parts(y, old_h, h) {
+            // Two new rows can share an old one.
+            if done != j {
+                let line = &from.data()[j * old_w * 4..][..old_w * 4];
+                for (to, column) in row.iter_mut().zip(&columns) {
+                    *to = [0.0; 4];
+                    for &(i, k) in column {
+                        for (t, c) in to.iter_mut().zip(&line[i * 4..]) {
+                            *t += f32::from(*c) * k;
+                        }
+                    }
+                }
+                done = j;
+            }
+            for (s, r) in sums.iter_mut().zip(&row) {
+                for (s, r) in s.iter_mut().zip(r) {
+                    *s += r * part;
+                }
+            }
+        }
+        for (to, s) in to.iter_mut().zip(sums.iter().flatten()) {
+            *to = (s + 0.5) as u8;
+        }
+    }
+    Some(new)
 }
 
 /// Draws in points. Edges are moved to whole pixels, so they stay sharp.
@@ -153,8 +234,20 @@ impl Painter {
 
     pub fn image(&mut self, image: &Image, r: Rect) {
         let e = self.edges(r);
+        if let Some(sizes) = &image.sizes {
+            // The same size at every place, also when points are not whole
+            // pixels. Else scrolling would make it again and again.
+            let [w, h] = [r.w, r.h].map(|v| (v * self.scale).round().max(1.0));
+            let place = [e[0], e[1], e[0] + w as i32, e[1] + h as i32];
+            let [l, t, right, b] = self.clip;
+            let seen = place[0] < right && place[2] > l && place[1] < b && place[3] > t;
+            if self.on && seen {
+                self.photo(image, sizes, place);
+            }
+            return;
+        }
         let (w, h) = (e[2] - e[0], e[3] - e[1]);
-        let from = image.0.as_ref();
+        let from = image.pixels.as_ref();
         self.each(e, |p, x, y| {
             let x = x as u32 * from.width() / w as u32;
             let y = y as u32 * from.height() / h as u32;
@@ -162,6 +255,48 @@ impl Painter {
                 let c = new.demultiply();
                 *p = solid(u32::from_be_bytes([0, c.red(), c.green(), c.blue()]));
             }
+        });
+    }
+
+    fn photo(&mut self, image: &Image, sizes: &RefCell<Vec<Pixmap>>, place: [i32; 4]) {
+        let (w, h) = ((place[2] - place[0]) as u32, (place[3] - place[1]) as u32);
+        let mut sizes = sizes.borrow_mut();
+        let made = match sizes.iter().position(|p| (p.width(), p.height()) == (w, h)) {
+            Some(i) => i,
+            None => {
+                let Some(new) = shrink(&image.pixels, w, h) else { return };
+                if sizes.len() == SIZES {
+                    sizes.remove(0);
+                }
+                sizes.push(new);
+                sizes.len() - 1
+            }
+        };
+        let from = sizes[made].pixels();
+        self.each(place, |p, x, y| {
+            let new = from[(y as u32 * w + x as u32) as usize];
+            let rest = 255 - u32::from(new.alpha());
+            let part = |new: u8, old: u8| new.saturating_add(((u32::from(old) * rest + 127) / 255) as u8);
+            let (r, g, b) =
+                (part(new.red(), p.red()), part(new.green(), p.green()), part(new.blue(), p.blue()));
+            *p = PremultipliedColorU8::from_rgba(r, g, b, 255).expect("solid colour");
+        });
+    }
+
+    /// `side` by `side` squares, true for dark, with a light border of four
+    /// squares around them. Every square is the same number of whole pixels.
+    pub(crate) fn squares(&mut self, cells: &[bool], side: usize, r: Rect) {
+        let all = side as i32 + 8;
+        let size = (r.w.min(r.h) * self.scale).round() as i32;
+        let one = (size / all).max(1);
+        let e = self.edges(r);
+        // What is left over goes around the border.
+        let (x, y) = (e[0] + (size - one * all) / 2, e[1] + (size - one * all) / 2);
+        let (light, dark) = (solid(0xffffff), solid(0x000000));
+        self.each([x, y, x + one * all, y + one * all], |p, x, y| {
+            let (x, y) = (x / one - 4, y / one - 4);
+            let inside = (0..side as i32).contains(&x) && (0..side as i32).contains(&y);
+            *p = if inside && cells[y as usize * side + x as usize] { dark } else { light };
         });
     }
 
@@ -231,23 +366,24 @@ impl Painter {
                 Align::Center => free / 2.0,
                 Align::Right => free,
             };
-        self.layout(&l, x, (r.y + r.h / 2.0) * s - l.height() / 2.0, style.color);
+        self.layout(&l, text, x, (r.y + r.h / 2.0) * s - l.height() / 2.0, style.color);
     }
 
     /// Text over several lines. Gives its height, also while nothing is drawn.
     pub fn paragraph(&mut self, text: &str, x: f32, y: f32, w: f32, style: Style) -> f32 {
         let l = self.text.layout(text, &style, self.scale, Some(w.max(1.0)));
-        self.layout(&l, x * self.scale, y * self.scale, style.color);
+        self.layout(&l, text, x * self.scale, y * self.scale, style.color);
         l.height() / self.scale
     }
 
     /// `x` and `y` are in pixels.
-    pub(crate) fn layout(&mut self, layout: &Layout<()>, x: f32, y: f32, color: Color) {
+    pub(crate) fn layout(&mut self, layout: &Layout<()>, text: &str, x: f32, y: f32, color: Color) {
         if !self.on {
             return;
         }
         let mut all = Vec::new();
-        self.text.glyphs(layout, x, y, |c, x, y| all.push((c, x, y)));
+        let rows = self.clip[1] as f32..self.clip[3] as f32;
+        self.text.glyphs(layout, text, x, y, rows, |c, x, y| all.push((c, x, y)));
         for (c, x, y) in all {
             self.cover(&c, x, y, color);
         }

@@ -35,6 +35,17 @@ function Place {
 function Go($x, $y) { $p = Place; [void][Win]::SetCursorPos($p.X + $x, $p.Y + $y); Start-Sleep -Milliseconds 120 }
 function Button($f) { [Win]::mouse_event($f, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80 }
 function Click($x, $y) { Go $x $y; Button 2; Button 4 }
+# The pixels of a part of the window, to see whether they change.
+function Part($x, $y, $wide, $high) {
+    $p = Place
+    $b = [System.Drawing.Bitmap]::new($wide, $high)
+    $g = [System.Drawing.Graphics]::FromImage($b)
+    $g.CopyFromScreen($p.X + $x, $p.Y + $y, 0, 0, $b.Size)
+    $m = [System.IO.MemoryStream]::new()
+    $b.Save($m, [System.Drawing.Imaging.ImageFormat]::Bmp)
+    $g.Dispose(); $b.Dispose()
+    [Convert]::ToBase64String($m.ToArray())
+}
 function Check($ok, $what) { if (-not $ok) { Shot 'failed'; throw "failed: $what" }; Write-Host "ok: $what" }
 
 $demo = Start-Process target/release/examples/demo.exe -PassThru
@@ -58,6 +69,24 @@ Click 300 498
 Start-Sleep 1
 Shot '2-typed'
 Check ((Get-Clipboard) -eq 'halo dunia') 'typing and copying'
+
+# The page "Kirim": a second line of text, and the menu of a file.
+Click 230 22
+Click 300 190
+foreach ($k in '^a', 'satu', '{ENTER}', 'dua', '^a', '^c') { [System.Windows.Forms.SendKeys]::SendWait($k) }
+Start-Sleep 1
+Check (((Get-Clipboard) -join '|') -eq 'satu|dua') 'a second line of text'
+Click 300 434
+Start-Sleep -Milliseconds 300
+$before = Part 310 440 140 50
+Button 8; Button 16
+Start-Sleep -Milliseconds 300
+Shot '2-menu'
+Check ((Part 310 440 140 50) -ne $before) 'a right click opens a menu'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep -Milliseconds 300
+Check ((Part 310 440 140 50) -eq $before) 'Escape closes it'
+Click 493 22
 
 Go 150 20
 Button 2

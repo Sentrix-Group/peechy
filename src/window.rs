@@ -231,7 +231,8 @@ impl<F: FnMut(&mut Ui)> App<F> {
         } else {
             (m.control_key(), m.control_key())
         };
-        if let Some(key) = key(e) {
+        let menu = m.shift_key() && e.logical_key == WinitKey::Named(NamedKey::F10);
+        if let Some(key) = if menu { Some(Key::Menu) } else { key(e) } {
             let mods = Mods { shift: m.shift_key(), command, word, alt: m.alt_key() };
             self.event(events, Event::Key { key, mods, repeat: e.repeat });
         }
@@ -285,6 +286,7 @@ fn key(e: &KeyEvent) -> Option<Key> {
         NamedKey::PageDown => Key::PageDown,
         NamedKey::Backspace => Key::Backspace,
         NamedKey::Delete => Key::Delete,
+        NamedKey::ContextMenu => Key::Menu,
         _ => return None,
     })
 }
@@ -371,6 +373,10 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
             WindowEvent::CursorLeft { .. } => self.event(events, Event::Leave),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 let event = match state {
+                    // A Mac with one button.
+                    ElementState::Pressed if cfg!(target_os = "macos") && self.mods.control_key() => {
+                        Event::Menu
+                    }
                     ElementState::Pressed => Event::Press { clicks: self.clicks() },
                     ElementState::Released => Event::Release,
                 };

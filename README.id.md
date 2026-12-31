@@ -9,8 +9,8 @@ Dibaca "pi-ci". [English](README.md)
 Ini versi awal. Belum ada di crates.io, dan API-nya masih berubah.
 
 - Tombol dan lainnya digambar sendiri dengan CPU, jadi tidak butuh GPU.
-- Ada tombol, sakelar, daftar, dialog, kolom teks, bilah progres, dan baris judul
-  sendiri.
+- Ada tombol, sakelar, daftar, menu, dialog, kolom teks, gambar, bilah progres,
+  dan baris judul sendiri.
 - Bisa dipakai dengan keyboard, dan isi jendelanya bisa dibaca pembaca layar.
 - Warna, ukuran, dan huruf diatur lewat tema. [Contoh yang sama dengan tema lain](docs/plain.png).
 - Tampilan bisa dites tanpa membuka jendela.

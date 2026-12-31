@@ -1,86 +1,11 @@
 //! Waking, closing, dialogs, disabled widgets, undo, scroll bars and keys.
 
-use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Role, TreeId};
+mod common;
+
+use accesskit::{Action, ActionData, Role};
+use common::*;
 use peechy::{Command, Event, Headless, Image, Item, Key, Mods, Theme, TitleBar, Ui};
 use std::time::Duration;
-
-const NONE: Mods = Mods { shift: false, command: false, word: false, alt: false };
-const SHIFT: Mods = Mods { shift: true, ..NONE };
-const CTRL: Mods = Mods { command: true, word: true, ..NONE };
-
-/// A state, its screen, and a window that is not there.
-struct Test<S> {
-    ui: Headless,
-    s: S,
-    screen: fn(&mut S, &mut Ui),
-}
-
-impl<S> Test<S> {
-    fn new(w: f32, h: f32, s: S, screen: fn(&mut S, &mut Ui)) -> Self {
-        Self::themed(w, h, Theme::pixel(), s, screen)
-    }
-
-    fn themed(w: f32, h: f32, theme: Theme, s: S, screen: fn(&mut S, &mut Ui)) -> Self {
-        let mut new = Self { ui: Headless::new(w, h, 1.0, theme), s, screen };
-        new.draw();
-        new
-    }
-
-    fn draw(&mut self) {
-        self.ui.draw(|ui| (self.screen)(&mut self.s, ui));
-    }
-
-    /// Handles it and draws, as a window does.
-    fn event(&mut self, e: Event) {
-        self.ui.event(e, |ui| (self.screen)(&mut self.s, ui));
-        self.draw();
-    }
-
-    fn key(&mut self, key: Key, mods: Mods) {
-        self.event(Event::Key { key, mods, repeat: false });
-    }
-
-    fn write(&mut self, text: &str) {
-        for c in text.chars() {
-            self.key(if c == ' ' { Key::Space } else { Key::Char(c) }, NONE);
-            self.event(Event::Text(c.into()));
-        }
-    }
-
-    /// The last one, because a dialog comes after its title.
-    fn find(&self, name: &str) -> Option<(NodeId, Node)> {
-        self.ui.tree().nodes.into_iter().rev().find(|n| n.1.label() == Some(name))
-    }
-
-    fn node(&self, name: &str) -> Node {
-        self.find(name).unwrap_or_else(|| panic!("no {name}")).1
-    }
-
-    fn middle(&self, name: &str) -> (f32, f32) {
-        let b = self.node(name).bounds().unwrap();
-        (((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
-    }
-
-    fn click_at(&mut self, (x, y): (f32, f32)) {
-        for e in [Event::Move(x, y), Event::Press { clicks: 1 }, Event::Release] {
-            self.event(e);
-        }
-    }
-
-    fn click(&mut self, name: &str) {
-        self.click_at(self.middle(name));
-    }
-
-    fn ask(&mut self, target_node: NodeId, action: Action, data: Option<ActionData>) {
-        self.event(Event::Access(ActionRequest { action, target_tree: TreeId::ROOT, target_node, data }));
-    }
-
-    fn focus(&self) -> String {
-        let tree = self.ui.tree();
-        let node = tree.nodes.iter().find(|n| n.0 == tree.focus).expect("the focus is in the tree");
-        node.1.label().unwrap_or_default().to_owned()
-    }
-}
 
 // ---- Waking --------------------------------------------------------------
 
@@ -367,7 +292,7 @@ fn form(s: &mut Form, ui: &mut Ui) {
         ui.switch("Switch", "", &mut s.on);
         s.count += u32::from(ui.choice("Row", "Value"));
         ui.text_field("Field", &mut s.text, "");
-        ui.list("List", 100.0, &[Item { text: "Item", detail: "" }], &mut s.chosen);
+        ui.list("List", 100.0, &[Item { text: "Item", detail: "", ..Default::default() }], &mut s.chosen);
     });
     s.count += u32::from(ui.button("Last"));
 }
@@ -502,7 +427,8 @@ fn undo_works_with_an_input_method_and_a_new_text() {
 
 fn long(s: &mut Option<usize>, ui: &mut Ui) {
     ui.scroll("Page", |ui| {
-        let items: Vec<Item> = (0..50).map(|_| Item { text: "Line", detail: "" }).collect();
+        let items: Vec<Item> =
+            (0..50).map(|_| Item { text: "Line", detail: "", ..Default::default() }).collect();
         ui.list("List", 200.0, &items, s);
         ui.space(1000.0);
     });

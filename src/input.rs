@@ -10,7 +10,7 @@ pub enum Event {
         clicks: u8,
     },
     Release,
-    /// The other button, for the menu of the window.
+    /// The other button, for a context menu or the menu of the window.
     Menu,
     /// Points to move the content down (above 0) or up.
     Wheel(f32),
@@ -50,6 +50,8 @@ pub enum Key {
     PageDown,
     Backspace,
     Delete,
+    /// The menu key, or Shift+F10.
+    Menu,
     /// A letter or digit, for shortcuts.
     Char(char),
 }

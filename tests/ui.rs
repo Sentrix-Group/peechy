@@ -47,7 +47,8 @@ impl Kit {
             ui.switch("Sound", "A note", &mut self.on);
             self.opened += u32::from(ui.choice("Language", "English"));
             ui.text_field("Name", &mut self.text, "Your name");
-            let items: Vec<Item> = self.items.iter().map(|t| Item { text: t, detail: "1 KB" }).collect();
+            let items: Vec<Item> =
+                self.items.iter().map(|t| Item { text: t, detail: "1 KB", ..Default::default() }).collect();
             ui.list("Files", 140.0, &items, &mut self.chosen);
             ui.space(20.0);
             ui.row(|ui| {

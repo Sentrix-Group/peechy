@@ -107,3 +107,27 @@ fn dropped_files_show_their_names() {
     let names: Vec<_> = app.files.iter().rev().take(2).map(|f| f.0.as_str()).collect();
     assert_eq!(names, ["日本.txt", "liburan.zip"]);
 }
+
+#[test]
+fn the_other_pages_work() {
+    let mut app = App::new();
+    app.menu = 0;
+    let mut ui = Headless::new(760.0, 900.0, 1.0, Theme::pixel());
+    ui.draw(|ui| app.screen(ui));
+    press(&mut ui, &mut app, "Kosongkan");
+    assert_eq!(app.message, "");
+    assert!(disabled(&ui, "Kosongkan"));
+    // To the list, and the second file to the top with the menu.
+    ui.key(Key::Tab, Mods::default(), |ui| app.screen(ui));
+    for key in [Key::Down, Key::Down, Key::Menu, Key::Enter] {
+        ui.key(key, Mods::default(), |ui| app.screen(ui));
+    }
+    assert_eq!((app.files[0].0.as_str(), app.files[1].0.as_str()), ("ocean-2.mp4", "ocean-1.mp4"));
+    let has = |ui: &Headless, name| ui.tree().nodes.iter().any(|n| n.1.label() == Some(name));
+    assert!(has(&ui, "Pratinjau ocean-2.mp4"));
+    app.menu = 1;
+    ui.draw(|ui| app.screen(ui));
+    assert!(has(&ui, "Kode QR contoh"));
+    // Never a real link.
+    assert!(!screen::CODE.contains("://") && !screen::CODE.contains("srsendd"));
+}

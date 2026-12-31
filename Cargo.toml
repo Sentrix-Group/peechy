@@ -34,6 +34,8 @@ fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
 [dev-dependencies]
 # Reads the tree the way a screen reader would, for the tests.
 accesskit_consumer = "0.39"
+# Makes the code that the demo shows. The library only draws it.
+qrcode = { version = "0.15", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

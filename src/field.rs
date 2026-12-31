@@ -1,15 +1,19 @@
-//! The text field. The cursor, the selection and letters of several code
-//! points are handled by the editor of parley.
+//! Text fields of one line and of several. The cursor, the selection and
+//! letters of several code points are handled by the editor of parley.
 
 use crate::ui::{Kind, Pointer};
 use crate::{Event, Id, Key, Mods, Rect, Style, Ui};
 use accesskit::{Action, ActionData, NodeId, Role, TextDirection, TextPosition, TextSelection};
-use parley::{Affinity, Cursor, PlainEditor, PlainEditorDriver, StyleProperty};
-use std::time::Duration;
+use parley::{Affinity, Cursor, Generation, OverflowWrap, PlainEditor, PlainEditorDriver, StyleProperty};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 pub(crate) struct Field {
     editor: PlainEditor<()>,
-    /// Pixels that are out of view at the left.
+    /// Several lines.
+    tall: bool,
+    /// Width of the lines in pixels, when there are several.
+    width: f32,
+    /// Pixels that are out of view at the left, when there is one line.
     scroll: f32,
     undo: Vec<Step>,
     redo: Vec<Step>,
@@ -18,6 +22,8 @@ pub(crate) struct Field {
     last: Option<(Change, usize, Duration)>,
     /// From before the input method began.
     composing: Option<Step>,
+    /// The letters, and the text they were made from.
+    lines: Option<(Generation, Rc<Vec<Line>>)>,
 }
 
 /// What undo brings back: the text, and both ends of the selection.
@@ -31,10 +37,14 @@ enum Change {
     Other,
 }
 
-/// How many steps a field remembers.
+/// How many steps a field remembers, and how many bytes in them.
 const STEPS: usize = 200;
+const BYTES: usize = 16 << 20;
 /// After a pause like this, typing is a new step.
 const PAUSE: Duration = Duration::from_secs(2);
+const SPACE: [char; 2] = [' ', '\n'];
+/// Between the border and the text, when there are several lines.
+const PAD: f32 = 12.0;
 
 impl Field {
     fn step(&self) -> Step {
@@ -59,11 +69,12 @@ impl Field {
                 kind == change && end == before.2 && now.saturating_sub(when) < PAUSE
             });
         let word =
-            change == Change::Typing && before.0[..before.2].ends_with(' ') && !text[..at].ends_with(' ');
+            change == Change::Typing && before.0[..before.2].ends_with(SPACE) && !text[..at].ends_with(SPACE);
         if !joins || word {
             self.undo.push(before);
-            if self.undo.len() > STEPS {
-                self.undo.remove(0);
+            let mut bytes: usize = self.undo.iter().map(|s| s.0.len()).sum();
+            while self.undo.len() > STEPS || (bytes > BYTES && self.undo.len() > 1) {
+                bytes -= self.undo.remove(0).0.len();
             }
         }
         self.redo.clear();
@@ -71,22 +82,36 @@ impl Field {
     }
 }
 
-/// Without line breaks and control characters.
-fn one_line(text: &str) -> String {
-    let text = text.trim_end_matches(['\r', '\n']).replace("\r\n", " ");
-    let text = text.replace(['\r', '\n', '\t'], " ");
-    text.chars().filter(|c| !c.is_control()).collect()
+/// Without control characters, and with one kind of line break or none.
+fn clean(text: &str, tall: bool) -> String {
+    let breaks = |s: &str, to| s.replace("\r\n", to).replace(['\r', '\n'], to);
+    let text = match tall {
+        true => breaks(text, "\n"),
+        false => breaks(text.trim_end_matches(['\r', '\n']), " ").replace('\t', " "),
+    };
+    text.chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect()
 }
 
 impl Ui {
     /// One line of text. Changes `value` itself, and is true when it was just
     /// changed. `hint` is shown while the field is empty.
     pub fn text_field(&mut self, name: &str, value: &mut String, hint: &str) -> bool {
+        let h = self.theme.button_height;
+        self.any_field(name, value, hint, h, false)
+    }
+
+    /// Text of several lines in a place of `h` points high. It wraps and
+    /// scrolls. Enter makes a new line, and Tab leaves the field.
+    pub fn text_area(&mut self, name: &str, value: &mut String, hint: &str, h: f32) -> bool {
+        self.any_field(name, value, hint, h, true)
+    }
+
+    fn any_field(&mut self, name: &str, value: &mut String, hint: &str, h: f32, tall: bool) -> bool {
         let t = self.theme.clone();
         let label = self.take(26.0);
         let bold = Style::new(t.text_size, t.text).weight(700.0);
         self.paint.text(name, Rect { h: 20.0, ..label }, bold);
-        let r = self.take(t.button_height);
+        let r = self.take(h);
         let id = self.id("field", name);
         self.focusable(id, r, Kind::Other);
         self.spot(id, r, Some(id), Pointer::Text);
@@ -95,10 +120,27 @@ impl Ui {
         let mut field = self.fields.remove(&id).unwrap_or_else(|| {
             let mut editor = PlainEditor::new(t.text_size);
             editor.edit_styles().insert(StyleProperty::FontFamily(self.paint.text.family()));
-            Field { editor, scroll: 0.0, undo: vec![], redo: vec![], last: None, composing: None }
+            // A long link also has to stay inside.
+            editor.edit_styles().insert(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+            Field {
+                editor,
+                tall,
+                width: 0.0,
+                scroll: 0.0,
+                undo: vec![],
+                redo: vec![],
+                last: None,
+                composing: None,
+                lines: None,
+            }
         });
         if field.editor.get_scale() != self.paint.scale {
             field.editor.set_scale(self.paint.scale);
+        }
+        let width = (inner.w * self.paint.scale).floor();
+        if tall && field.width != width {
+            field.width = width;
+            field.editor.set_width(Some(width));
         }
         if field.editor.text() != value.as_str() {
             // The app changed it, so older steps are about another text.
@@ -108,9 +150,14 @@ impl Ui {
             (field.last, field.composing) = (None, None);
             self.drive(&mut field, |d| d.move_to_text_end());
         }
+        // The cursor has to come into view.
+        let mut show = false;
         if self.takes_keys(id) {
             if std::mem::take(&mut self.entered) {
-                self.drive(&mut field, |d| d.select_all());
+                show = true;
+                if !tall {
+                    self.drive(&mut field, |d| d.select_all());
+                }
             }
         } else if field.editor.is_composing() {
             self.drive(&mut field, |d| d.clear_compose());
@@ -122,18 +169,28 @@ impl Ui {
         let undo = self.undo_key(id);
         if let Some(back) = undo {
             self.undo(&mut field, back);
+            show = true;
         } else if self.event.is_some() {
             let change = match &self.event {
                 Some(Event::Text(_)) => Change::Typing,
                 Some(Event::Key { key: Key::Backspace | Key::Delete, .. }) => Change::Deleting,
                 // Space comes as a key and as text, and only the text counts.
-                Some(Event::Key { key: Key::Space | Key::Char(_), mods, .. }) if !mods.command => {
+                Some(Event::Key { key: Key::Space | Key::Enter | Key::Char(_), mods, .. })
+                    if !mods.command =>
+                {
                     Change::Typing
                 }
                 _ => Change::Other,
             };
+            // The pointer only scrolls when it is dragged out of the field.
+            let still = match self.event {
+                Some(Event::Press { .. }) => true,
+                Some(Event::Move(..)) => self.pointer.is_none_or(|p| p.1 >= r.y && p.1 < r.bottom()),
+                _ => false,
+            };
             let before = field.composing.take().unwrap_or_else(|| field.step());
             self.edit(id, inner, &mut field);
+            show |= self.event.is_none() && !still;
             if field.editor.is_composing() {
                 field.composing = Some(before);
             } else {
@@ -145,8 +202,7 @@ impl Ui {
         if changed {
             *value = field.editor.text().to_string();
         }
-        self.draw_field(id, r, inner, &mut field, hint);
-        self.field_node(id, name, r, inner, &field, hint);
+        self.draw_field(id, name, r, inner, &mut field, hint, show);
         self.fields.insert(id, field);
         changed
     }
@@ -184,9 +240,15 @@ impl Ui {
     }
 
     fn edit(&mut self, id: Id, inner: Rect, field: &mut Field) {
-        let x = self.pointer.map_or(0.0, |p| (p.0 - inner.x) * self.paint.scale + field.scroll);
-        // There is one line, so any height in it will do.
-        let y = field.editor.try_layout().map_or(1.0, |l| l.height() / 2.0);
+        let (left, top) = self.origin(id, inner, field);
+        let p = self.pointer.unwrap_or_default();
+        let x = p.0 * self.paint.scale - left;
+        let y = match field.tall {
+            true => p.1 * self.paint.scale - top,
+            // There is one line, so any height in it will do.
+            false => field.editor.try_layout().map_or(1.0, |l| l.height() / 2.0),
+        };
+        let tall = field.tall;
         let focused = self.takes_keys(id);
         let Some(event) = self.event.take() else { return };
         match &event {
@@ -195,7 +257,17 @@ impl Ui {
                 d.finish_compose();
                 match clicks {
                     1 => d.move_to_point(x, y),
-                    2 => d.select_word_at_point(x, y),
+                    2 => {
+                        d.select_word_at_point(x, y);
+                        // Beside the end of a line, the last word and not
+                        // the line break.
+                        let range = d.editor.raw_selection().text_range();
+                        if range.start > 0 && d.editor.raw_text().get(range.clone()) == Some("\n") {
+                            d.move_to_byte(range.start);
+                            d.select_word_left();
+                        }
+                    }
+                    _ if tall => d.select_hard_line_at_point(x, y),
                     _ => d.select_all(),
                 }
             }),
@@ -204,7 +276,7 @@ impl Ui {
             }
             Event::Text(s) if focused => self.drive(field, |d| {
                 d.clear_compose();
-                insert(d, s);
+                insert(d, s, tall);
             }),
             Event::Preedit(s, at) if focused => self.drive(field, |d| {
                 if s.is_empty() {
@@ -216,7 +288,7 @@ impl Ui {
                 }
             }),
             Event::Key { key, mods, .. } if focused => {
-                if !self.edit_key(field, *key, *mods) {
+                if !self.edit_key(field, *key, *mods, (inner.h - 2.0 * PAD) * self.paint.scale) {
                     self.event = Some(event);
                 }
             }
@@ -225,15 +297,21 @@ impl Ui {
                     d.clear_compose();
                     d.select_all();
                     d.delete_selection();
-                    insert(d, s);
+                    insert(d, s, tall);
                 }),
                 (Action::ReplaceSelectedText, Some(ActionData::Value(s))) => {
-                    self.drive(field, |d| insert(d, s));
+                    self.drive(field, |d| insert(d, s, tall));
                 }
                 (Action::SetTextSelection, Some(ActionData::SetTextSelection(s))) => {
-                    let letters = letters(&field.editor);
+                    let lines = field.lines();
                     let end = field.editor.raw_text().len();
-                    let at = |p: TextPosition| letters.get(p.character_index).map_or(end, |l| l.start);
+                    let at = |p: TextPosition| {
+                        let line = usize::try_from(p.node.0.wrapping_sub(run_id(id, 0).0)).ok();
+                        let line = line.and_then(|i| lines.get(i));
+                        line.map_or(end, |l| {
+                            l.letters.get(p.character_index).map_or(l.range.end, |l| l.start)
+                        })
+                    };
                     self.drive(field, |d| d.select_byte_range(at(s.anchor), at(s.focus)));
                 }
                 _ => self.event = Some(event),
@@ -243,7 +321,8 @@ impl Ui {
     }
 
     /// False when the key is not for a text field.
-    fn edit_key(&mut self, field: &mut Field, key: Key, mods: Mods) -> bool {
+    fn edit_key(&mut self, field: &mut Field, key: Key, mods: Mods, page: f32) -> bool {
+        let tall = field.tall;
         let selected = field.editor.selected_text().map(str::to_owned);
         if let Key::Char(c) = key {
             if !mods.command || mods.alt {
@@ -258,7 +337,7 @@ impl Ui {
                 }
                 ('v', _) => {
                     let s = self.clipboard.get();
-                    self.drive(field, |d| insert(d, &s));
+                    self.drive(field, |d| insert(d, &s, tall));
                 }
                 _ => return false,
             }
@@ -269,12 +348,35 @@ impl Ui {
             let at = field.editor.raw_selection().focus().index();
             let half = |c| matches!(c, '\u{1f1e6}'..='\u{1f1ff}' | '\u{20e3}');
             if field.editor.raw_text()[..at].ends_with(half)
-                && let Some(l) = letters(&field.editor).iter().find(|l| l.end == at)
+                && let lines = field.lines()
+                && let Some(l) = lines.iter().flat_map(|l| &l.letters).find(|l| l.end == at)
             {
                 self.drive(field, |d| {
                     d.select_byte_range(l.start, l.end);
                     d.delete_selection();
                 });
+                return true;
+            }
+        }
+        if tall {
+            // Lines that fit in the field.
+            let page = field.editor.try_layout().map_or(1.0, |l| page * l.len() as f32 / l.height());
+            let page = (page as isize - 1).max(1);
+            let lines = match key {
+                Key::Up => -1,
+                Key::Down => 1,
+                Key::PageUp => -page,
+                Key::PageDown => page,
+                _ => 0,
+            };
+            if lines != 0 {
+                let Some(layout) = field.editor.try_layout() else { return true };
+                let new = field.editor.raw_selection().move_lines(layout, lines, mods.shift);
+                self.drive(field, |d| d.set_selection(new));
+                return true;
+            }
+            if key == Key::Enter && !mods.command && !mods.alt {
+                self.drive(field, |d| insert(d, "\n", true));
                 return true;
             }
         }
@@ -296,6 +398,10 @@ impl Ui {
             (Key::Right, false, true) => d.select_right(),
             (Key::Right, true, false) => d.move_word_right(),
             (Key::Right, true, true) => d.select_word_right(),
+            (Key::Home, false, false) if tall => d.move_to_line_start(),
+            (Key::Home, false, true) if tall => d.select_to_line_start(),
+            (Key::End, false, false) if tall => d.move_to_line_end(),
+            (Key::End, false, true) if tall => d.select_to_line_end(),
             (Key::Home, _, false) => d.move_to_text_start(),
             (Key::Home, _, true) => d.select_to_text_start(),
             (Key::End, _, false) => d.move_to_text_end(),
@@ -310,24 +416,51 @@ impl Ui {
         known
     }
 
-    fn draw_field(&mut self, id: Id, r: Rect, inner: Rect, field: &mut Field, hint: &str) {
+    /// Where the text begins in the window, in pixels.
+    fn origin(&self, id: Id, inner: Rect, field: &Field) -> (f32, f32) {
+        let s = self.paint.scale;
+        if field.tall {
+            return (inner.x * s, ((inner.y + PAD - self.scroll_of(id)) * s).round());
+        }
+        let h = field.editor.try_layout().map_or(0.0, |l| l.height());
+        (inner.x * s - field.scroll, ((inner.y + inner.h / 2.0) * s - h / 2.0).round())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_field(
+        &mut self,
+        id: Id,
+        name: &str,
+        r: Rect,
+        inner: Rect,
+        field: &mut Field,
+        hint: &str,
+        show: bool,
+    ) {
         let t = self.theme.clone();
         let focused = self.has_focus(id);
         let s = self.paint.scale;
-        let editor = &field.editor;
-        let Some(layout) = editor.try_layout() else { return };
-
-        // Keep the cursor in view, and no empty space at the end.
-        let caret = editor.cursor_geometry(0.0).map_or(0.0, |c| c.x0 as f32);
-        let room = inner.w * s - 2.0;
-        let most = (layout.full_width() - room).max(0.0);
-        field.scroll = field.scroll.min(most).min(caret).max(caret - room).max(0.0);
+        let Some(layout) = field.editor.try_layout() else { return };
+        let content = layout.height() / s + 2.0 * PAD;
+        if field.tall {
+            // The app may have made the text shorter.
+            let y = self.scroll_of(id).min((content - r.h).max(0.0));
+            self.scroll_to(id, y);
+        } else {
+            // Keep the cursor in view, and no empty space at the end.
+            let caret = field.editor.cursor_geometry(0.0).map_or(0.0, |c| c.x0 as f32);
+            let room = inner.w * s - 2.0;
+            let most = (layout.full_width() - room).max(0.0);
+            field.scroll = field.scroll.min(most).min(caret).max(caret - room).max(0.0);
+        }
 
         self.paint.round(r, t.radius, None, t.back);
         self.paint.round(r, t.radius, Some(1.0), if focused { t.accent } else { t.border });
-        self.paint.set_clip(self.clip.intersect(inner.inset(-2.0)));
-        let x = inner.x * s - field.scroll;
-        let y = ((inner.y + inner.h / 2.0) * s - layout.height() / 2.0).round();
+        let outside = field.tall.then(|| self.begin_region(id, r, PAD));
+        let editor = &field.editor;
+        let clip = if field.tall { inner.inset(-2.0).intersect(r.inset(2.0)) } else { inner.inset(-2.0) };
+        self.paint.set_clip(self.clip.intersect(clip));
+        let (x, y) = self.origin(id, inner, field);
         let place = |b: parley::BoundingBox| {
             let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
             Rect::new((x + b.x0 as f32) / s, (y + b.y0 as f32) / s, w / s, h / s)
@@ -338,54 +471,64 @@ impl Ui {
             }
         }
         if editor.raw_text().is_empty() {
-            self.paint.text(hint, inner, Style::new(t.text_size, t.dim));
+            let style = Style::new(t.text_size, t.dim);
+            match field.tall {
+                true => _ = self.paint.paragraph(hint, inner.x, y / s, inner.w, style),
+                false => self.paint.text(hint, inner, style),
+            }
         }
-        self.paint.layout(layout, x, y, t.text);
+        self.paint.layout(layout, editor.raw_text(), x, y, t.text);
         // Text of the input method that is not ready has a line under it.
         if let Some(part) = editor.raw_compose() {
-            let end =
-                |i| place(Cursor::from_byte_index(layout, i, Affinity::Downstream).geometry(layout, 0.0));
-            let (a, b) = (end(part.start), end(part.end));
-            self.paint.fill(Rect::new(a.x, a.bottom() - 1.0, b.x - a.x, 1.0), t.accent);
+            let end = |i, side| Cursor::from_byte_index(layout, i, side);
+            let part = parley::Selection::new(
+                end(part.start, Affinity::Downstream),
+                end(part.end, Affinity::Upstream),
+            );
+            for (b, _) in part.geometry(layout) {
+                let b = place(b);
+                self.paint.fill(Rect::new(b.x, b.bottom() - 1.0, b.w, 1.0), t.accent);
+            }
         }
         if focused {
             // It does not blink, so a window at rest does nothing.
             if let Some(c) = editor.cursor_geometry(0.0).map(place) {
                 self.paint.fill(Rect { w: 1.5, ..c }, t.accent);
+                if show && let Some(region) = self.region.filter(|_| field.tall) {
+                    self.show = Some((c, region));
+                }
             }
             self.ime = Some(place(editor.ime_cursor_area()).intersect(self.window()));
         }
         self.paint.set_clip(self.clip);
+
+        self.field_node(id, name, r, inner, field, hint);
+        if let Some(outside) = outside {
+            self.end_region(outside, content);
+        }
+        self.close_node();
         self.ring(id, r);
     }
 
-    fn field_node(&mut self, id: Id, name: &str, r: Rect, inner: Rect, field: &Field, hint: &str) {
-        let editor = &field.editor;
-        let run_id = NodeId(id.0 ^ (1 << 63));
-        let letters = letters(editor);
+    /// The field, with a part for every line in it. Leaves the node open.
+    fn field_node(&mut self, id: Id, name: &str, r: Rect, inner: Rect, field: &mut Field, hint: &str) {
+        let lines = field.lines();
+        let (left, top) = self.origin(id, inner, field);
         let s = self.paint.scale;
-
-        let mut run = self.node(Role::TextRun, "", inner);
-        run.set_value(editor.raw_text());
-        run.set_text_direction(TextDirection::LeftToRight);
-        let lengths = letters.iter().map(|l| u8::try_from(l.end - l.start).unwrap_or(u8::MAX));
-        run.set_character_lengths(lengths.collect::<Vec<_>>());
-        let places = letters.iter().map(|l| (l.x - field.scroll) / s);
-        run.set_character_positions(places.collect::<Vec<_>>());
-        run.set_character_widths(letters.iter().map(|l| l.w / s).collect::<Vec<_>>());
-        let words = letters.iter().enumerate().filter(|(_, l)| l.word);
-        run.set_word_starts(words.filter_map(|(i, _)| u8::try_from(i).ok()).collect::<Vec<_>>());
+        let editor = &field.editor;
 
         let actions =
             [Action::Focus, Action::SetValue, Action::SetTextSelection, Action::ReplaceSelectedText];
-        let mut node = self.widget(Role::TextInput, name, r, &actions);
+        let role = if field.tall { Role::MultilineTextInput } else { Role::TextInput };
+        let mut node = self.widget(role, name, r, &actions);
         node.set_value(editor.raw_text());
         if !hint.is_empty() {
             node.set_placeholder(hint);
         }
-        let at = |byte: usize| TextPosition {
-            node: run_id,
-            character_index: letters.iter().filter(|l| l.start < byte).count(),
+        let at = |byte: usize| {
+            let i = lines.partition_point(|l| l.range.end <= byte).min(lines.len().saturating_sub(1));
+            let letters = lines.get(i).map_or(&[][..], |l| &l.letters);
+            TextPosition { node: run_id(id, i), character_index: letters.partition_point(|l| l.start < byte) }
         };
         let selection = editor.raw_selection();
         node.set_text_selection(TextSelection {
@@ -393,16 +536,46 @@ impl Ui {
             focus: at(selection.focus().index()),
         });
         self.open_node(id, node);
-        self.add_node(run_id, run);
-        self.close_node();
+
+        for (i, line) in lines.iter().enumerate() {
+            let place = match field.tall {
+                true => Rect::new(inner.x, (top + line.y) / s, inner.w, line.h / s),
+                false => inner,
+            };
+            let mut run = self.node(Role::TextRun, "", place);
+            run.set_value(&editor.raw_text()[line.range.clone()]);
+            run.set_text_direction(TextDirection::LeftToRight);
+            let letters = &line.letters;
+            let lengths = letters.iter().map(|l| u8::try_from(l.end - l.start).unwrap_or(u8::MAX));
+            run.set_character_lengths(lengths.collect::<Vec<_>>());
+            let places = letters.iter().map(|l| (left + l.x) / s - inner.x);
+            run.set_character_positions(places.collect::<Vec<_>>());
+            run.set_character_widths(letters.iter().map(|l| l.w / s).collect::<Vec<_>>());
+            let words = letters.iter().enumerate().filter(|(_, l)| l.word);
+            run.set_word_starts(words.filter_map(|(i, _)| u8::try_from(i).ok()).collect::<Vec<_>>());
+            self.add_node(run_id(id, i), run);
+        }
     }
 }
 
-fn insert(d: &mut PlainEditorDriver<'_, ()>, text: &str) {
-    let text = one_line(text);
+/// The part of a field that holds one line.
+fn run_id(field: Id, line: usize) -> Id {
+    NodeId((field.0 ^ (1 << 63)).wrapping_add(line as u64))
+}
+
+fn insert(d: &mut PlainEditorDriver<'_, ()>, text: &str, tall: bool) {
+    let text = clean(text, tall);
     if !text.is_empty() {
         d.insert_or_replace_selection(&text);
     }
+}
+
+/// A line as it is drawn, with its line break. `y` and `h` are in pixels.
+struct Line {
+    range: Range<usize>,
+    y: f32,
+    h: f32,
+    letters: Vec<Letter>,
 }
 
 /// A letter as people see it, which can be several code points.
@@ -414,19 +587,39 @@ struct Letter {
     word: bool,
 }
 
-fn letters(editor: &PlainEditor<()>) -> Vec<Letter> {
-    let runs = editor.try_layout().into_iter().flat_map(|l| l.lines()).flat_map(|l| l.runs());
-    let mut all: Vec<Letter> = runs
-        .flat_map(|r| r.clusters())
-        .map(|c| Letter {
-            start: c.text_range().start,
-            end: c.text_range().end,
-            x: c.visual_offset().unwrap_or(0.0),
-            w: c.advance(),
-            word: c.is_word_boundary(),
-        })
-        .filter(|l| l.end > l.start)
-        .collect();
-    all.sort_by_key(|l| l.start);
-    all
+impl Field {
+    /// Made again only when the text or its place changed.
+    fn lines(&mut self) -> Rc<Vec<Line>> {
+        let now = self.editor.generation();
+        if let Some((made, lines)) = &self.lines
+            && *made == now
+        {
+            return lines.clone();
+        }
+        let line = |l: parley::Line<'_, ()>| {
+            let mut letters: Vec<Letter> = l
+                .runs()
+                .flat_map(|r| r.clusters())
+                .map(|c| Letter {
+                    start: c.text_range().start,
+                    end: c.text_range().end,
+                    x: c.visual_offset().unwrap_or(0.0),
+                    w: c.advance(),
+                    word: c.is_word_boundary(),
+                })
+                .filter(|l| l.end > l.start)
+                .collect();
+            letters.sort_by_key(|l| l.start);
+            let m = l.metrics();
+            Line {
+                range: l.text_range(),
+                y: m.block_min_coord,
+                h: m.block_max_coord - m.block_min_coord,
+                letters,
+            }
+        };
+        let lines = Rc::new(self.editor.try_layout().into_iter().flat_map(|l| l.lines()).map(line).collect());
+        self.lines = Some((now, Rc::clone(&lines)));
+        lines
+    }
 }

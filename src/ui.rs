@@ -2,6 +2,7 @@
 //! screen readers. The widgets are in `widgets.rs` and `field.rs`.
 
 use crate::field::Field;
+use crate::overlay::{Menu, Tip, TipText};
 use crate::{Color, Event, Key, Painter, Rect, Theme, Waker};
 use accesskit::{Action, ActionData, Affine, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
 use std::collections::{HashMap, HashSet};
@@ -54,8 +55,8 @@ pub(crate) enum Pointer {
 }
 
 /// A place that reacts to the pointer.
-struct Spot {
-    id: Id,
+pub(crate) struct Spot {
+    pub id: Id,
     rect: Rect,
     /// What gets the focus on a click.
     focus: Option<Id>,
@@ -70,6 +71,9 @@ pub(crate) struct Region {
     pub parent: Option<usize>,
     /// Not behind a dialog and not disabled.
     pub live: bool,
+    /// What comes into view stays this far from the bottom, and without
+    /// `FADE` also from the top.
+    pub edge: f32,
 }
 
 /// Tells where the focus starts in a dialog.
@@ -114,6 +118,8 @@ impl Clipboard {
         match self {
             Self::Memory(s) => *s = text.to_owned(),
             // Nothing useful to do when another program holds the clipboard.
+            // Other programs on Windows expect their own line breaks.
+            Self::System(c) if cfg!(windows) => _ = c.set_text(text.replace('\n', "\r\n")),
             Self::System(c) => _ = c.set_text(text),
         }
     }
@@ -148,12 +154,16 @@ pub struct Ui {
     /// Heights of dialogs, known after they were drawn once.
     pub(crate) heights: HashMap<Id, f32>,
     /// The dialog that is open. Only what is inside it can be used.
-    modal: Option<Id>,
+    pub(crate) modal: Option<Id>,
     /// Open dialogs, and the focus from before each of them.
     before: Vec<(Id, Option<Id>, usize)>,
     /// A dialog just opened, so the focus has to go into it.
     fresh: bool,
     pub(crate) fields: HashMap<Id, Field>,
+    pub(crate) menu: Option<Menu>,
+    pub(crate) tip: Option<Tip>,
+    /// The pointer was used last, and not the keyboard.
+    pub(crate) pointing: bool,
 
     // Made again for every picture and every event.
     pub(crate) event: Option<Event>,
@@ -171,14 +181,17 @@ pub struct Ui {
     keep_open: bool,
     /// The close button was pressed.
     pub(crate) ask_close: bool,
-    spots: Vec<Spot>,
+    pub(crate) spots: Vec<Spot>,
     pub(crate) order: Vec<Stop>,
     pub(crate) regions: Vec<Region>,
     pub(crate) region: Option<usize>,
-    nodes: Vec<(Id, Node)>,
+    pub(crate) nodes: Vec<(Id, Node)>,
     open: Vec<(Id, Node)>,
     seen: HashMap<u64, u32>,
     files: Vec<PathBuf>,
+    pub(crate) tip_text: Option<TipText>,
+    /// What has to come into view, and the region it is in.
+    pub(crate) show: Option<(Rect, usize)>,
     pub(crate) title: Option<Rect>,
 
     // For the window.
@@ -219,6 +232,9 @@ impl Ui {
             before: Vec::new(),
             fresh: false,
             fields: HashMap::new(),
+            menu: None,
+            tip: None,
+            pointing: true,
             event: None,
             area: Rect::default(),
             clip: Rect::default(),
@@ -238,6 +254,8 @@ impl Ui {
             open: Vec::new(),
             seen: HashMap::new(),
             files: Vec::new(),
+            tip_text: None,
+            show: None,
             title: None,
             commands: Vec::new(),
             wake: None,
@@ -464,7 +482,7 @@ impl Ui {
     }
 
     /// A request from a screen reader for this widget.
-    fn asked(&self, id: Id, action: Action) -> Option<&Option<ActionData>> {
+    pub(crate) fn asked(&self, id: Id, action: Action) -> Option<&Option<ActionData>> {
         match &self.event {
             Some(Event::Access(r)) if r.target_node == id && r.action == action => Some(&r.data),
             _ => None,
@@ -510,10 +528,10 @@ impl Ui {
     /// Scrolls so that `r` is in view, also when lists are in each other.
     fn reveal(&mut self, mut r: Rect, mut region: Option<usize>) {
         while let Some(i) = region {
-            let (id, view) = (self.regions[i].id, self.regions[i].view);
+            let Region { id, view, edge, .. } = self.regions[i];
             let before = self.scroll_of(id);
-            let over = r.y - view.y - 8.0;
-            let under = r.bottom() - view.bottom() + FADE.min(view.h / 3.0);
+            let over = r.y - view.y - if edge == FADE { 8.0 } else { edge };
+            let under = r.bottom() - view.bottom() + edge.min(view.h / 3.0);
             if over < 0.0 {
                 self.scroll_by(i, over);
             } else if under > 0.0 {
@@ -537,13 +555,28 @@ impl Ui {
                 let old = self.hover;
                 self.hover = self.spot_at_pointer().map(|s| s.id);
                 // Nothing to do, unless a selection is being dragged.
+                let first = !std::mem::replace(&mut self.pointing, true);
+                if self.hover != old
+                    && let Some(m) = &mut self.menu
+                {
+                    m.point_at(self.hover);
+                }
                 if self.pressed.is_none() {
-                    return self.hover != old;
+                    return self.hover != old || first;
                 }
             }
             Event::Press { clicks } => {
                 self.keyboard = false;
                 self.entered = false;
+                self.pointing = true;
+                if let Some(m) = &self.menu
+                    && !self.pointer.is_some_and(|p| m.rect.contains(p))
+                {
+                    // Only closes the menu.
+                    self.menu = None;
+                    self.pressed = None;
+                    return true;
+                }
                 if let Some(edge) = self.edge() {
                     self.commands.push(Command::Resize(edge));
                     return false;
@@ -564,12 +597,22 @@ impl Ui {
                 }
             }
             Event::Menu => {
+                if self.menu.take().is_some() {
+                    // What was behind it can be used again.
+                    self.paint.on = false;
+                    self.pass(None, screen);
+                    self.hover = self.spot_at_pointer().map(|s| s.id);
+                }
                 if self.in_title() {
                     self.commands.push(Command::Menu);
+                    return true;
                 }
-                return false;
+                self.keyboard = false;
+                if let Some(id) = self.spot_at_pointer().and_then(|s| s.focus) {
+                    self.focus = Some(id);
+                }
             }
-            Event::Key { .. } => self.keyboard = true,
+            Event::Key { .. } => (self.keyboard, self.pointing) = (true, false),
             Event::FilesOver(over) => self.files_over = *over,
             Event::File(path) => {
                 self.files_over = false;
@@ -579,6 +622,7 @@ impl Ui {
                 self.active = *active;
                 if !active {
                     self.pressed = None;
+                    self.menu = None;
                 }
             }
             Event::Access(r)
@@ -587,6 +631,11 @@ impl Ui {
                 self.focus = Some(r.target_node);
             }
             _ => {}
+        }
+        if matches!(event, Event::Press { .. } | Event::Key { .. } | Event::Menu)
+            && let Some(tip) = &mut self.tip
+        {
+            tip.hidden = true;
         }
         let released = matches!(event, Event::Release);
         let close = matches!(event, Event::Close);
@@ -689,6 +738,11 @@ impl Ui {
         self.nodes.clear();
         self.open.clear();
         self.seen.clear();
+        self.tip_text = None;
+        self.show = None;
+        if let Some(m) = &mut self.menu {
+            m.used = false;
+        }
         self.set_clip(self.window());
         self.paint.fill(self.window(), self.theme.back);
 
@@ -696,6 +750,7 @@ impl Ui {
         root.set_transform(Affine::scale(self.paint.scale.into()));
         self.open.push((ROOT, root));
         screen(self);
+        self.overlays();
         while !self.open.is_empty() {
             self.close_node();
         }
@@ -708,6 +763,9 @@ impl Ui {
         self.heights.retain(|id, _| dialogs.contains(id));
         for i in 0..self.regions.len() {
             self.scroll_by(i, 0.0);
+        }
+        if let Some((r, region)) = self.show.take() {
+            self.reveal(r, Some(region));
         }
         if let Some(top) = self.dialogs.last().copied() {
             self.only_node(top);

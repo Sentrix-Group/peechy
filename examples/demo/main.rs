@@ -83,6 +83,32 @@ fn pictures(folder: &Path) -> Result<(), peechy::Error> {
         ui.draw(|ui| app.screen(ui));
         ui.save_png(folder.join(format!("{name}-3-seret.png")))?;
         ui.event(Event::File(PathBuf::from("liburan.zip")), |ui| app.screen(ui));
+
+        // The other pages: text and photos, a tooltip, a menu and the code.
+        app.menu = 0;
+        app.chosen = Some(1);
+        ui.draw(|ui| app.screen(ui));
+        ui.event(key(Key::Tab), |ui| app.screen(ui));
+        ui.draw(|ui| app.screen(ui));
+        ui.save_png(folder.join(format!("{name}-7-kirim.png")))?;
+        ui.event(key(Key::Tab), |ui| app.screen(ui));
+        ui.event(key(Key::Tab), |ui| app.screen(ui));
+        ui.draw(|ui| app.screen(ui));
+        ui.wait(Duration::from_secs(1));
+        ui.draw(|ui| app.screen(ui));
+        ui.save_png(folder.join(format!("{name}-8-penjelasan.png")))?;
+        ui.event(key(Key::Tab), |ui| app.screen(ui));
+        ui.event(key(Key::Menu), |ui| app.screen(ui));
+        ui.draw(|ui| app.screen(ui));
+        ui.save_png(folder.join(format!("{name}-9-menu.png")))?;
+        ui.event(key(Key::Escape), |ui| app.screen(ui));
+        ui.event(Event::Move(8.0, h - 60.0), |ui| app.screen(ui));
+        ui.event(Event::Wheel(5000.0), |ui| app.screen(ui));
+        ui.draw(|ui| app.screen(ui));
+        ui.save_png(folder.join(format!("{name}-10-foto.png")))?;
+        app.menu = 1;
+        ui.draw(|ui| app.screen(ui));
+        ui.save_png(folder.join(format!("{name}-11-terima.png")))?;
     }
     Ok(())
 }
