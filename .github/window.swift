@@ -32,7 +32,8 @@ guard let window = place() else {
 print("place \(window)")
 
 func mouse(_ type: CGEventType, _ x: CGFloat, _ y: CGFloat, _ button: CGMouseButton = .left) {
-    let at = CGPoint(x: window.minX + x, y: window.minY + y)
+    let now = place() ?? window
+    let at = CGPoint(x: now.minX + x, y: now.minY + y)
     CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: at, mouseButton: button)?
         .post(tap: .cghidEventTap)
     usleep(120_000)
@@ -69,6 +70,16 @@ type("ac", .maskCommand)
 sleep(1)
 let copied = NSPasteboard.general.string(forType: .string)
 check(copied == "satu\ndua", "typing two lines and copying, got \(copied ?? "nothing")")
+
+// Twice on the title bar makes it large.
+func double(_ x: CGFloat, _ y: CGFloat) {
+    click(x, y)
+    click(x, y)
+    sleep(1)
+}
+double(150, 20)
+let large = place()?.width ?? 0
+check(large > window.width, "a double click makes it large, \(large) wide")
 
 mouse(.mouseMoved, 300, 434)
 mouse(.rightMouseDown, 300, 434, .right)

@@ -142,7 +142,11 @@ impl<F: FnMut(&mut Ui)> App<F> {
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(());
         };
-        self.ui.maximized = o.window.is_maximized();
+        // A Mac changes the frame for a moment to find this out, and then the
+        // release of a click gets lost. There we only remember what we did.
+        if !cfg!(target_os = "macos") {
+            self.ui.maximized = o.window.is_maximized();
+        }
         self.ui.time = self.start.elapsed();
         self.ui.resize(size.width, size.height, o.window.scale_factor() as f32);
         self.ui.waker().done();
@@ -189,7 +193,10 @@ impl<F: FnMut(&mut Ui)> App<F> {
                 Command::Drag => _ = o.window.drag_window(),
                 Command::Resize(e) => _ = o.window.drag_resize_window(direction(e)),
                 Command::Minimize => o.window.set_minimized(true),
-                Command::Maximize => o.window.set_maximized(!o.window.is_maximized()),
+                Command::Maximize => {
+                    self.ui.maximized = !self.ui.maximized;
+                    o.window.set_maximized(self.ui.maximized);
+                }
                 Command::Menu => {
                     let (x, y) = self.ui.pointer.unwrap_or_default();
                     o.window.show_window_menu(LogicalPosition::new(x, y));
