@@ -58,6 +58,9 @@ func type(_ text: String, _ flags: CGEventFlags = []) {
     }
 }
 
+// The first click on a Mac only makes the window active.
+click(400, 76)
+usleep(500_000)
 click(230, 22)
 click(300, 190)
 type("a", .maskCommand)
