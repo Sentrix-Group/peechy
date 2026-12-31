@@ -1,53 +1,13 @@
 //! The screen of the demo. All names, files and speeds are made up, and
 //! nothing is sent.
 
-use peechy::{Align, Image, Item, MenuItem, Painter, Rect, Style, Theme, TitleBar, Ui, Waker};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use peechy::{Align, Color, Image, Item, Painter, Rect, Style, Task, Theme, Ui, Window, Words};
 use std::time::{Duration, Instant};
 
-const GOLD: u32 = 0xd4b483;
+const GOLD: Color = Color::hex(0xd4b483);
 
 /// What the code on "Terima" says. Never a link that works.
 pub const CODE: &str = "Ini hanya contoh dari peechy, bukan link.";
-
-/// A pretended transfer in its own thread. It only counts.
-pub struct Sending {
-    /// From 0 to 1000.
-    sent: Arc<AtomicU32>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Sending {
-    fn start(trip: Duration, window: Waker) -> Self {
-        let new = Self::halfway(0);
-        let (sent, stop) = (new.sent.clone(), new.stop.clone());
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            while !stop.load(Ordering::Relaxed) {
-                let part = (start.elapsed().as_secs_f32() / trip.as_secs_f32()).min(1.0);
-                sent.store((part * 1000.0) as u32, Ordering::Relaxed);
-                window.wake();
-                if part >= 1.0 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(33));
-            }
-        });
-        new
-    }
-
-    /// Without a thread, for pictures that are always the same.
-    pub fn halfway(sent: u32) -> Self {
-        Self { sent: Arc::new(sent.into()), stop: Arc::default() }
-    }
-}
-
-impl Drop for Sending {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
 
 /// Everything the app knows. The library keeps none of this.
 pub struct App {
@@ -61,7 +21,7 @@ pub struct App {
     pub chosen: Option<usize>,
     /// How long the pretended transfer takes.
     pub trip: Duration,
-    pub sending: Option<Sending>,
+    pub sending: Option<Task<()>>,
     pub sent: f32,
     /// The question before the window closes.
     pub leaving: bool,
@@ -69,8 +29,17 @@ pub struct App {
     pub message: String,
     photos: Vec<Image>,
     code: Vec<bool>,
-    logo: Image,
     parcel: Image,
+}
+
+pub fn window(theme: Theme) -> Window {
+    let mut words = Words::default();
+    words.minimize = "Kecilkan ke taskbar".into();
+    words.maximize = "Besarkan".into();
+    words.restore = "Kembalikan ukuran".into();
+    words.close = "Tutup jendela".into();
+    let logo = Image::from_png(include_bytes!("logo.png")).expect("logo.png");
+    Window::new("srsendd").min_size(480.0, 320.0).theme(theme).icon(logo).words(words)
 }
 
 impl App {
@@ -103,24 +72,16 @@ impl App {
             code: qrcode::QrCode::new(CODE)
                 .map(|c| c.into_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect())
                 .unwrap_or_default(),
-            logo: Image::from_png(include_bytes!("logo.png")).expect("logo.png"),
             parcel: Image::from_png(include_bytes!("parcel.png")).expect("parcel.png"),
         }
     }
 
     pub fn screen(&mut self, ui: &mut Ui) {
-        let bar = TitleBar {
-            icon: &self.logo,
-            name: "srsendd",
-            menu: &["Kirim", "Terima", "Riwayat", "Pengaturan"],
-            buttons: ["Kecilkan ke taskbar", "Besarkan", "Kembalikan ukuran", "Tutup jendela"],
-        };
-        ui.title_bar(&bar, &mut self.menu);
-        // On every screen, or a transfer would never end on another one.
-        if let Some(s) = &self.sending {
-            let sent = s.sent.load(Ordering::Relaxed);
-            self.sent = sent as f32 / 1000.0;
-            if sent >= 1000 {
+        ui.title_tabs(&["Kirim", "Terima", "Riwayat", "Pengaturan"], &mut self.menu);
+        // On every page, or a transfer would never end on another one.
+        if let Some(task) = &mut self.sending {
+            self.sent = task.progress();
+            if task.result().is_some() {
                 self.sending = None;
                 self.status = "Terkirim ke Xiaomi 14T Pro.";
             }
@@ -131,10 +92,10 @@ impl App {
         }
 
         match self.menu {
-            0 => ui.scroll("Kirim", |ui| self.send(ui)),
-            1 => ui.scroll("Terima", |ui| self.receive(ui)),
-            3 => ui.scroll("Pengaturan", |ui| self.settings(ui)),
-            _ => ui.scroll("Contoh", |ui| ui.text("Layar ini belum ada di contoh.")),
+            0 => self.send(ui),
+            1 => self.receive(ui),
+            3 => self.settings(ui),
+            _ => ui.text("Layar ini belum ada di contoh."),
         }
         if ui.files_over() {
             drop_here(ui);
@@ -151,10 +112,11 @@ impl App {
     }
 
     fn ask_to_leave(&mut self, ui: &mut Ui) {
-        let text = "Transfer masih berjalan dan akan berhenti.";
         let mut stay = false;
-        let escape = ui.dialog("Keluar dari srsendd?", text, |ui| {
-            ui.row_of(2, |ui| {
+        let escape = ui.dialog("Keluar dari srsendd?", |ui| {
+            ui.text("Transfer masih berjalan dan akan berhenti.");
+            ui.space(24.0);
+            ui.columns(2, |ui| {
                 if ui.danger("Keluar") {
                     ui.close();
                 }
@@ -165,98 +127,85 @@ impl App {
     }
 
     fn send(&mut self, ui: &mut Ui) {
-        ui.text_area("Teks", &mut self.message, "Tulis atau tempel teks di sini", 120.0);
-        ui.space(12.0);
+        ui.hint("Tulis atau tempel teks di sini").text_area("Teks", &mut self.message);
         if ui.enabled(!self.message.is_empty(), |ui| ui.button("Kosongkan")) {
             self.message.clear();
         }
         ui.tooltip("Menghapus semua teks di atas. File di bawah tetap ada.");
-        ui.space(18.0);
 
         ui.heading("File yang akan dikirim");
-        ui.space(4.0);
         // By its name, so that a file keeps its photo.
-        let photo = |name: &str| self.photos.get(name.bytes().map(usize::from).sum::<usize>() % 4);
-        let items: Vec<Item> =
-            self.files.iter().map(|(text, detail)| Item { text, detail, image: photo(text) }).collect();
-        ui.list("File yang akan dikirim", 184.0, &items, &mut self.chosen);
-        let line = |text, enabled| MenuItem { text, enabled };
-        let menu = [
-            line("Buka", false),
-            line("Taruh paling atas", self.chosen.is_some_and(|i| i > 0)),
-            line("Hapus dari daftar", self.chosen.is_some()),
-        ];
-        match (ui.context_menu(&menu), self.chosen) {
-            (Some(1), Some(i)) => {
+        let photo = |name: &str| &self.photos[name.bytes().map(usize::from).sum::<usize>() % 4];
+        ui.height(184.0).list("File yang akan dikirim", self.files.len(), &mut self.chosen, |i| {
+            let (name, size) = &self.files[i];
+            Item::new(name).detail(size).image(photo(name))
+        });
+        ui.context_menu(|ui| {
+            ui.enabled(false, |ui| ui.button("Buka"));
+            if ui.enabled(self.chosen.is_some_and(|i| i > 0), |ui| ui.button("Taruh paling atas"))
+                && let Some(i) = self.chosen
+            {
                 self.files[..=i].rotate_right(1);
                 self.chosen = Some(0);
             }
-            (Some(2), Some(i)) => {
+            if ui.enabled(self.chosen.is_some(), |ui| ui.button("Hapus dari daftar"))
+                && let Some(i) = self.chosen.take()
+            {
                 self.files.remove(i);
-                self.chosen = None;
             }
-            _ => {}
-        }
-        if let Some((image, file)) =
-            self.chosen.and_then(|i| self.files.get(i)).and_then(|f| Some((photo(&f.0)?, f)))
-        {
+        });
+        if let Some((name, _)) = self.chosen.and_then(|i| self.files.get(i)) {
             ui.space(18.0);
-            ui.image(image, &format!("Pratinjau {}", file.0), 200.0);
+            ui.height(200.0).image(&format!("Pratinjau {name}"), photo(name));
         }
     }
 
     fn receive(&mut self, ui: &mut Ui) {
         ui.heading("Siap menerima");
         ui.text(&format!("Terlihat sebagai {}. Jendela ini boleh ditutup.", self.name));
-        ui.space(18.0);
-        ui.code(&self.code, "Kode QR contoh", 248.0);
-        ui.space(18.0);
+        ui.canvas("Kode QR contoh", 248.0, |p, r| code(p, r, &self.code));
         ui.text("Kode ini hanya contoh, tidak membuka apa pun.");
     }
 
     fn settings(&mut self, ui: &mut Ui) {
         ui.heading("Umum");
-        if ui.choice("Bahasa", if self.english { "English" } else { "Indonesia" }) {
+        if ui.open_row("Bahasa", if self.english { "English" } else { "Indonesia" }) {
             self.english = !self.english;
         }
-        ui.switch("Notifikasi", "", &mut self.notify);
+        ui.switch("Notifikasi", &mut self.notify);
         // Without notifications there is no sound to choose.
-        ui.enabled(self.notify, |ui| ui.switch("Suara", "", &mut self.sound));
-        ui.space(18.0);
+        ui.enabled(self.notify, |ui| ui.switch("Suara", &mut self.sound));
 
         ui.heading("File");
-        if ui.choice("Lokasi file", "Downloads\\srsendd") {
+        if ui.open_row("Lokasi file", "Downloads\\srsendd") {
             self.status = "Memilih folder belum ada di contoh.";
         }
-        ui.switch("Simpan riwayat", "", &mut self.history);
-        ui.space(18.0);
+        ui.switch("Simpan riwayat", &mut self.history);
 
         ui.heading("Laptop");
-        ui.space(4.0);
-        ui.text_field("Nama perangkat", &mut self.name, "Nama laptop ini");
-        ui.space(18.0);
+        ui.hint("Nama laptop ini").text_field("Nama perangkat", &mut self.name);
 
         ui.heading("File yang akan dikirim");
-        ui.space(4.0);
-        let items: Vec<Item> =
-            self.files.iter().map(|(text, detail)| Item { text, detail, ..Default::default() }).collect();
-        ui.list("File yang akan dikirim", 184.0, &items, &mut self.chosen);
+        ui.height(184.0).list("File yang akan dikirim", self.files.len(), &mut self.chosen, |i| {
+            Item::new(&self.files[i].0).detail(&self.files[i].1)
+        });
         self.transfer(ui);
     }
 
     fn transfer(&mut self, ui: &mut Ui) {
         let (sent, parcel, now) = (self.sent, &self.parcel, ui.time());
         let t = ui.theme().clone();
-        ui.canvas(56.0, |p, r| track(p, r, &t, parcel, sent, now));
-        ui.progress_with("Kemajuan kiriman", sent, 48.0, |p, r| barcode(p, r, t.empty, sent));
+        ui.space(0.0);
+        ui.progress_with("Kemajuan kiriman", sent, 104.0, |p, r| {
+            track(p, Rect { h: 56.0, ..r }, &t, parcel, sent, now);
+            barcode(p, Rect::new(r.x, r.y + 56.0, r.w, 48.0), t.empty, sent);
+        });
         ui.space(18.0);
         ui.row(|ui| {
             let again = self.sending.is_none() && self.sent > 0.0;
             let send = ui.key("kirim").primary(if again { "Kirim lagi" } else { "Kirim file" });
             if send && self.sending.is_none() {
-                self.sending = Some(Sending::start(self.trip, ui.waker()));
-                self.sent = 0.0;
-                self.status = "Mengirim ke Xiaomi 14T Pro.";
+                self.send_in(ui, self.trip);
             }
             if ui.enabled(self.sending.is_some(), |ui| ui.button("Batalkan")) {
                 self.sending = None;
@@ -264,8 +213,37 @@ impl App {
                 self.status = "Dibatalkan.";
             }
         });
-        ui.space(16.0);
-        ui.text(self.status);
+        ui.status(self.status);
+    }
+
+    /// A pretended transfer in its own thread. It only counts.
+    fn send_in(&mut self, ui: &Ui, trip: Duration) {
+        self.sent = 0.0;
+        self.status = "Mengirim ke Xiaomi 14T Pro.";
+        self.sending = Some(ui.task(move |t| {
+            let start = Instant::now();
+            while !t.stopped() && start.elapsed() < trip {
+                t.set_progress(start.elapsed().as_secs_f32() / trip.as_secs_f32());
+                std::thread::sleep(Duration::from_millis(33));
+            }
+            t.set_progress(1.0);
+        }));
+    }
+}
+
+/// A QR code: the rows of a square one after another, true for dark. Black on
+/// white with a border of four squares in every theme, and every square is the
+/// same number of whole pixels, or a camera may not read it.
+fn code(p: &mut Painter, r: Rect, cells: &[bool]) {
+    let side = cells.len().isqrt();
+    let s = p.scale();
+    let one = (r.h * s / (side + 8) as f32).floor().max(1.0) / s;
+    let (x, y) = ((r.x * s).round() / s, (r.y * s).round() / s);
+    let all = one * (side + 8) as f32;
+    p.fill(Rect::new(x, y, all, all), Color::hex(0xffffff));
+    for i in (0..cells.len()).filter(|i| cells[*i]) {
+        let (column, row) = ((i % side + 4) as f32, (i / side + 4) as f32);
+        p.fill(Rect::new(x + column * one, y + row * one, one, one), Color::hex(0x000000));
     }
 }
 
@@ -310,7 +288,7 @@ fn track(p: &mut Painter, r: Rect, t: &Theme, parcel: &Image, sent: f32, now: Du
 }
 
 /// Only a picture, there is no data in it. The gold part has been sent.
-fn barcode(p: &mut Painter, r: Rect, empty: u32, sent: f32) {
+fn barcode(p: &mut Painter, r: Rect, empty: Color, sent: f32) {
     let one = r.w / 300.0;
     let (mut x, mut n) = (0u32, 11u32);
     while x < 298 {
@@ -329,7 +307,7 @@ fn drop_here(ui: &mut Ui) {
     let w = ui.window();
     let r = Rect::new(0.0, top, w.w, w.h - top);
     let p = ui.painter();
-    p.fill(r, 0x17140f);
+    p.fill(r, Color::hex(0x17140f));
     let mut at = 0.0;
     while at < r.w.max(r.h) {
         for side in [

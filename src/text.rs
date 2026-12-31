@@ -10,33 +10,44 @@ use skrifa::{
 use std::{collections::HashMap, ops::Range, rc::Rc};
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 
+/// Where text stands in its place.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Align {
+    /// At the left edge.
     #[default]
     Left,
+    /// In the middle.
     Center,
+    /// At the right edge.
     Right,
 }
 
 /// How a piece of text looks. Start with [`Style::new`].
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Style {
+    /// In points.
     pub size: f32,
     /// 400 is normal, 700 bold, 800 extra bold.
     pub weight: f32,
+    /// Colour of the letters.
     pub color: crate::Color,
+    /// Left, in the middle or right.
     pub align: Align,
 }
 
 impl Style {
+    /// Normal weight, at the left.
     pub fn new(size: f32, color: crate::Color) -> Self {
         Self { size, weight: 400.0, color, align: Align::Left }
     }
 
+    /// 400 is normal, 700 bold, 800 extra bold.
     pub fn weight(self, weight: f32) -> Self {
         Self { weight, ..self }
     }
 
+    /// Left, in the middle or right.
     pub fn align(self, align: Align) -> Self {
         Self { align, ..self }
     }

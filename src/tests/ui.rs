@@ -1,16 +1,15 @@
 //! Feeds events to screens without a window.
 
+use super::{CTRL, NONE, SHIFT};
+use crate::headless::Headless;
+use crate::test::{Key, Mods};
+use crate::ui::{Command, Edge};
+use crate::{Event, Item, Theme, Ui, Window};
 use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Role, Toggled, TreeId};
-use peechy::{Command, Edge, Event, Headless, Image, Item, Key, Mods, Theme, TitleBar, Ui};
 use std::time::Duration;
-
-const NONE: Mods = Mods { shift: false, command: false, word: false, alt: false };
-const SHIFT: Mods = Mods { shift: true, ..NONE };
-const CTRL: Mods = Mods { command: true, word: true, ..NONE };
 
 /// A screen with one of every widget, and what it holds.
 struct Kit {
-    icon: Image,
     menu: usize,
     on: bool,
     text: String,
@@ -23,10 +22,8 @@ struct Kit {
 
 impl Kit {
     fn new() -> Self {
-        let icon = Image::from_png(include_bytes!("../examples/demo/logo.png")).unwrap();
         let items = (0..100).map(|i| format!("Line {i}")).collect();
         Self {
-            icon,
             menu: 0,
             on: false,
             text: "hello".into(),
@@ -39,29 +36,27 @@ impl Kit {
     }
 
     fn screen(&mut self, ui: &mut Ui) {
-        let buttons = ["Minimise", "Maximise", "Restore", "Close"];
-        let bar = TitleBar { icon: &self.icon, name: "Kit", menu: &["One", "Two", "Three"], buttons };
-        ui.title_bar(&bar, &mut self.menu);
-        ui.scroll("Page", |ui| {
-            ui.heading("Things");
-            ui.switch("Sound", "A note", &mut self.on);
-            self.opened += u32::from(ui.choice("Language", "English"));
-            ui.text_field("Name", &mut self.text, "Your name");
-            let items: Vec<Item> =
-                self.items.iter().map(|t| Item { text: t, detail: "1 KB", ..Default::default() }).collect();
-            ui.list("Files", 140.0, &items, &mut self.chosen);
-            ui.space(20.0);
-            ui.row(|ui| {
-                self.count += u32::from(ui.primary("Add"));
-                self.moving ^= ui.button("Move");
-            });
-            ui.progress("Done", 0.25);
-            ui.text("The end");
+        ui.title_tabs(&["One", "Two", "Three"], &mut self.menu);
+        ui.heading("Things");
+        ui.note("A note").switch("Sound", &mut self.on);
+        self.opened += u32::from(ui.open_row("Language", "English"));
+        ui.hint("Your name").text_field("Name", &mut self.text);
+        ui.height(140.0)
+            .list("Files", self.items.len(), &mut self.chosen, |i| Item::new(&self.items[i]).detail("1 KB"));
+        ui.row(|ui| {
+            self.count += u32::from(ui.primary("Add"));
+            self.moving ^= ui.button("Move");
         });
+        ui.progress("Done", 0.25);
+        ui.status("The end");
         if self.moving {
             ui.redraw_after(Duration::from_millis(33));
         }
     }
+}
+
+fn window(w: f32, h: f32, theme: Theme) -> Window {
+    Window::new("Kit").size(w, h).theme(theme)
 }
 
 /// The screen with its state, to keep the tests short.
@@ -76,7 +71,7 @@ impl Test {
     }
 
     fn sized(w: f32, h: f32, scale: f32) -> Self {
-        let mut new = Self { ui: Headless::new(w, h, scale, Theme::pixel()), kit: Kit::new() };
+        let mut new = Self { ui: Headless::new(window(w, h, Theme::pixel()), scale), kit: Kit::new() };
         new.draw();
         new
     }
@@ -90,7 +85,8 @@ impl Test {
     }
 
     fn key(&mut self, key: Key, mods: Mods) {
-        self.ui.key(key, mods, |ui| self.kit.screen(ui));
+        self.event(Event::Key { key, mods, repeat: false });
+        self.draw();
     }
 
     fn type_text(&mut self, text: &str) {
@@ -110,13 +106,20 @@ impl Test {
     }
 
     fn click_at(&mut self, x: f32, y: f32) {
-        self.ui.click(x, y, |ui| self.kit.screen(ui));
+        for e in [Event::Move(x, y), Event::Press { clicks: 1 }, Event::Release] {
+            self.event(e);
+        }
+        self.draw();
     }
 
     fn focus(&self) -> String {
         let tree = self.ui.tree();
         let node = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
         node.1.label().unwrap_or_default().to_owned()
+    }
+
+    fn tabs(&self) -> NodeId {
+        self.ui.tree().nodes.iter().find(|n| n.1.role() == Role::TabList).unwrap().0
     }
 
     fn focus_on(&mut self, name: &str) {
@@ -141,8 +144,11 @@ impl Test {
         (s.anchor.character_index, s.focus.character_index)
     }
 
+    /// How far a list is, or the page of a tab.
     fn scroll(&self, name: &str) -> f64 {
-        self.node(name).1.scroll_y().unwrap()
+        let nodes = self.ui.tree().nodes;
+        let mut found = nodes.iter().filter(|n| n.1.label() == Some(name));
+        found.find_map(|n| n.1.scroll_y()).unwrap()
     }
 }
 
@@ -193,8 +199,12 @@ fn tab_goes_through_all_and_back() {
 #[test]
 fn enter_space_and_arrows_work() {
     let mut t = Test::new();
-    t.focus_on("Kit");
+    // The window has the same name as its tabs.
+    t.key(Key::Tab, NONE);
     t.key(Key::Right, NONE);
+    t.key(Key::Right, NONE);
+    assert_eq!((t.kit.menu, t.ui.tree().focus), (2, t.tabs()));
+    t.key(Key::Left, NONE);
     assert_eq!(t.kit.menu, 1);
     t.focus_on("Sound");
     t.key(Key::Space, NONE);
@@ -410,10 +420,11 @@ fn the_tree_has_roles_names_and_states() {
     t.kit.chosen = Some(1);
     t.draw();
     let role = |name| t.node(name).1.role();
+    let page = t.ui.tree().nodes.into_iter().find(|n| n.1.role() == Role::ScrollView).unwrap().1;
+    assert_eq!(page.label(), Some("One"));
     assert_eq!(role("Kit"), Role::TabList);
     assert_eq!(role("One"), Role::Tab);
     assert_eq!(role("Close"), Role::Button);
-    assert_eq!(role("Page"), Role::ScrollView);
     assert_eq!(role("Things"), Role::Heading);
     assert_eq!(role("Sound"), Role::Switch);
     assert_eq!(role("Language"), Role::Button);
@@ -493,7 +504,7 @@ fn the_title_bar_moves_and_sizes_the_window() {
     assert_eq!(press(&mut t, 698.0, 890.0, 1), [Command::Resize(Edge::BottomRight)]);
     assert_eq!(press(&mut t, 400.0, 1.0, 1), [Command::Resize(Edge::Top)]);
     for (name, command) in
-        [("Minimise", Command::Minimize), ("Maximise", Command::Maximize), ("Close", Command::Close)]
+        [("Minimize", Command::Minimize), ("Maximize", Command::Maximize), ("Close", Command::Close)]
     {
         t.click(name);
         assert_eq!(t.ui.commands(), [command]);
@@ -523,10 +534,10 @@ fn size_and_scale_can_change() {
     t.event(Event::Move(300.0, 200.0));
     t.event(Event::Wheel(1e6));
     t.draw();
-    assert!(t.scroll("Page") > 0.0);
+    assert!(t.scroll("One") > 0.0);
     t.ui.resize(700.0, 1000.0, 2.0);
     t.draw();
-    assert_eq!(t.scroll("Page"), 0.0);
+    assert_eq!(t.scroll("One"), 0.0);
     assert_eq!(t.ui.pixels().0, 1400);
     t.click("Add");
     assert_eq!(t.kit.count, 1);
@@ -559,7 +570,7 @@ fn the_same_screen_gives_the_same_picture() {
 #[test]
 fn another_theme_works_with_the_same_screen() {
     let mut kit = Kit::new();
-    let mut ui = Headless::new(700.0, 900.0, 1.0, Theme::plain());
+    let mut ui = Headless::new(window(700.0, 900.0, Theme::light()), 1.0);
     ui.draw(|ui| kit.screen(ui));
     assert_eq!(ui.pixels().2[(890 * 700 + 5) * 4..][..3], [0xfa; 3]);
 }

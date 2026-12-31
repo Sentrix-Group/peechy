@@ -1,8 +1,9 @@
+use crate::test::{Key, Mods};
 use std::path::PathBuf;
 
 /// What can happen to a window. The window makes these, and so do tests.
 #[derive(Clone, Debug)]
-pub enum Event {
+pub(crate) enum Event {
     Move(f32, f32),
     Leave,
     /// Main button down. `clicks` is 2 for a double click and 3 for a triple.
@@ -32,36 +33,4 @@ pub enum Event {
     Close,
     /// A request from a screen reader.
     Access(accesskit::ActionRequest),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Key {
-    Tab,
-    Enter,
-    Space,
-    Escape,
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Backspace,
-    Delete,
-    /// The menu key, or Shift+F10.
-    Menu,
-    /// A letter or digit, for shortcuts.
-    Char(char),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Mods {
-    pub shift: bool,
-    /// Ctrl, or Command on a Mac.
-    pub command: bool,
-    /// Moves by word: Ctrl, or Option on a Mac.
-    pub word: bool,
-    pub alt: bool,
 }

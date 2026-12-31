@@ -1,7 +1,10 @@
 //! The real window: winit for the window, softbuffer for the pixels.
 
-use crate::ui::{Clipboard, Pointer, STEP};
-use crate::{Command, Edge, Event, Key, Mods, Theme, Ui, Waker};
+use crate::ui::{Clipboard, Command, Edge, Pointer, STEP};
+use crate::{
+    Event, Image, Theme, Ui, Waker, Words,
+    test::{Key, Mods},
+};
 use std::time::{Duration, Instant};
 use std::{fmt, num::NonZeroU32, rc::Rc};
 use winit::{
@@ -28,6 +31,9 @@ impl From<accesskit_winit::Event> for Outside {
     }
 }
 
+/// What [`run`] gives, so that `main` can return it.
+pub type Result = std::result::Result<(), Error>;
+
 /// The window could not be opened or drawn.
 #[derive(Debug)]
 pub struct Error(pub(crate) String);
@@ -45,26 +51,78 @@ fn error(e: impl fmt::Display) -> Error {
 }
 
 /// How the window starts. Sizes are in points.
-#[derive(Clone, Debug)]
+///
+/// ```no_run
+/// use peechy::{Theme, Window};
+/// let mut on = false;
+/// Window::new("Lamp")
+///     .size(420.0, 300.0)
+///     .theme(Theme::pixel())
+///     .run(move |ui| _ = ui.switch("Light", &mut on))
+///     .unwrap();
+/// ```
 pub struct Window {
-    pub name: String,
-    pub size: (f32, f32),
-    pub min_size: (f32, f32),
+    pub(crate) name: String,
+    pub(crate) size: (f32, f32),
+    min_size: (f32, f32),
+    pub(crate) theme: Theme,
+    pub(crate) icon: Option<Image>,
+    pub(crate) words: Words,
 }
 
 impl Window {
-    pub fn new(name: &str, w: f32, h: f32) -> Self {
-        Self { name: name.to_owned(), size: (w, h), min_size: (320.0, 240.0) }
+    /// A window of 760 by 560 points, with this name in its title bar.
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            size: (760.0, 560.0),
+            min_size: (320.0, 240.0),
+            theme: Theme::default(),
+            icon: None,
+            words: Words::default(),
+        }
     }
 
+    /// The size it opens with.
+    pub fn size(self, w: f32, h: f32) -> Self {
+        Self { size: (w, h), ..self }
+    }
+
+    /// The user cannot make it smaller than this.
     pub fn min_size(self, w: f32, h: f32) -> Self {
         Self { min_size: (w, h), ..self }
     }
+
+    /// The colours, sizes and font.
+    pub fn theme(self, theme: Theme) -> Self {
+        Self { theme, ..self }
+    }
+
+    /// A small picture before the name in the title bar.
+    pub fn icon(self, icon: Image) -> Self {
+        Self { icon: Some(icon), ..self }
+    }
+
+    /// The words of the library in another language.
+    pub fn words(self, words: Words) -> Self {
+        Self { words, ..self }
+    }
+
+    /// Opens the window and returns when it is closed. `screen` is called for
+    /// every event and every picture.
+    pub fn run(self, screen: impl FnMut(&mut Ui)) -> Result {
+        open(self, screen)
+    }
 }
 
-/// Opens the window and returns when it is closed. `screen` is called for
-/// every event and every picture.
-pub fn run(window: Window, theme: Theme, screen: impl FnMut(&mut Ui)) -> Result<(), Error> {
+/// Opens a window with this name and returns when it is closed. `screen` is
+/// called for every event and every picture, so it has to be quick. For more
+/// than a name there is [`Window`].
+pub fn run(name: &str, screen: impl FnMut(&mut Ui)) -> Result {
+    Window::new(name).run(screen)
+}
+
+fn open(window: Window, screen: impl FnMut(&mut Ui)) -> Result {
     let events = EventLoop::<Outside>::with_user_event().build().map_err(error)?;
     let clipboard = match arboard::Clipboard::new() {
         Ok(c) => Clipboard::System(c),
@@ -75,8 +133,9 @@ pub fn run(window: Window, theme: Theme, screen: impl FnMut(&mut Ui)) -> Result<
     // Fails after the window closed. Then there is nothing to wake.
     let waker = Waker::new(move || _ = proxy.send_event(Outside::Wake));
     let mut app = App {
-        ui: Ui::new(&window.name, theme, clipboard, waker),
-        settings: window,
+        name: window.name.clone(),
+        sizes: (window.size, window.min_size),
+        ui: Ui::new(window, clipboard, waker),
         screen,
         proxy: events.create_proxy(),
         open: None,
@@ -99,7 +158,9 @@ struct Open {
 
 struct App<F> {
     ui: Ui,
-    settings: Window,
+    name: String,
+    /// At the start, and at least.
+    sizes: ((f32, f32), (f32, f32)),
     screen: F,
     proxy: EventLoopProxy<Outside>,
     open: Option<Open>,
@@ -112,12 +173,11 @@ struct App<F> {
 }
 
 impl<F: FnMut(&mut Ui)> App<F> {
-    fn open(&mut self, events: &ActiveEventLoop) -> Result<(), Error> {
-        let (w, h) = self.settings.size;
-        let (min_w, min_h) = self.settings.min_size;
+    fn open(&mut self, events: &ActiveEventLoop) -> Result {
+        let ((w, h), (min_w, min_h)) = self.sizes;
         // Not visible yet: accesskit needs that, and it avoids a white flash.
         let look = winit::window::Window::default_attributes()
-            .with_title(&self.settings.name)
+            .with_title(&self.name)
             .with_inner_size(LogicalSize::new(w, h))
             .with_min_inner_size(LogicalSize::new(min_w, min_h))
             .with_decorations(false)
@@ -135,7 +195,7 @@ impl<F: FnMut(&mut Ui)> App<F> {
         Ok(())
     }
 
-    fn draw(&mut self) -> Result<(), Error> {
+    fn draw(&mut self) -> Result {
         let Some(o) = &mut self.open else { return Ok(()) };
         let size = o.window.inner_size();
         // A minimised window can have no size at all.

@@ -93,6 +93,16 @@ fn shrink(from: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
     Some(new)
 }
 
+/// A picture that lies over the screen, for a dialog.
+struct Layer {
+    /// While it is drawn on, what is below it is kept here.
+    pixels: Pixmap,
+    r: Rect,
+    radius: f32,
+    room: Rect,
+    shade: f32,
+}
+
 /// Draws in points. Edges are moved to whole pixels, so they stay sharp.
 pub struct Painter {
     pub(crate) pixels: Pixmap,
@@ -102,6 +112,7 @@ pub struct Painter {
     pub(crate) on: bool,
     /// Left, top, right, bottom in pixels.
     clip: [i32; 4],
+    layers: Vec<Layer>,
 }
 
 impl Painter {
@@ -112,6 +123,7 @@ impl Painter {
             text: Text::new(theme),
             on: false,
             clip: [0; 4],
+            layers: Vec::new(),
         }
     }
 
@@ -153,6 +165,56 @@ impl Painter {
         }
     }
 
+    /// Pixels in a point. Something that has to end on whole pixels can use
+    /// it.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Draws on something new until `end_layer`, to lay over the rest later.
+    pub(crate) fn begin_layer(&mut self) -> usize {
+        if self.on
+            && let Some(new) = Pixmap::new(self.pixels.width(), self.pixels.height())
+        {
+            let pixels = std::mem::replace(&mut self.pixels, new);
+            let none = Rect::default();
+            self.layers.push(Layer { pixels, r: none, radius: 0.0, room: none, shade: 0.0 });
+        }
+        self.layers.len()
+    }
+
+    /// Only `r` of the layer counts, and `room` below it gets darker.
+    pub(crate) fn end_layer(&mut self, layer: usize, r: Rect, radius: f32, room: Rect, shade: f32) {
+        if self.on
+            && let Some(l) = layer.checked_sub(1).and_then(|i| self.layers.get_mut(i))
+        {
+            std::mem::swap(&mut l.pixels, &mut self.pixels);
+            (l.r, l.radius, l.room, l.shade) = (r, radius, room, shade);
+        }
+    }
+
+    pub(crate) fn flatten(&mut self) {
+        for l in std::mem::take(&mut self.layers) {
+            self.shade(l.room, Color::hex(0), l.shade);
+            let from = l.pixels.pixels();
+            let w = l.pixels.width() as i32;
+            if l.radius <= 0.0 {
+                let e = self.edges(l.r);
+                self.each(e, |p, x, y| *p = from[((e[1] + y) * w + e[0] + x) as usize]);
+                continue;
+            }
+            let shape = self.outline(l.r, l.radius).finish().and_then(|p| Coverage::new(&p));
+            let Some(c) = shape else { continue };
+            let h = c.data.len() as i32 / c.w;
+            self.each([c.x, c.y, c.x + c.w, c.y + h], |p, x, y| {
+                let new = from[((c.y + y) * w + c.x + x) as usize];
+                let color = Color([new.red(), new.green(), new.blue()]);
+                *p = mix(*p, color, u32::from(c.data[(y * c.w + x) as usize]));
+            });
+        }
+    }
+
+    /// Fills a box.
     pub fn fill(&mut self, r: Rect, color: Color) {
         let new = solid(color);
         self.each(self.edges(r), |p, _, _| *p = new);
@@ -182,10 +244,14 @@ impl Painter {
             };
         }
         let half = width.map_or(0.0, |w| w / 2.0);
-        let r = r.inset(half);
+        let p = self.outline(r.inset(half), radius - half);
+        self.path(p, width, color);
+    }
+
+    fn outline(&self, r: Rect, radius: f32) -> PathBuilder {
         let s = self.scale;
         let [x, y, w, h] = [r.x, r.y, r.w, r.h].map(|v| v * s);
-        let c = ((radius - half) * s).min(w / 2.0).min(h / 2.0).max(0.0);
+        let c = (radius * s).min(w / 2.0).min(h / 2.0).max(0.0);
         // Close to a quarter of a circle.
         let k = c * 0.4477;
         let (right, bottom) = (x + w, y + h);
@@ -200,9 +266,10 @@ impl Painter {
         p.line_to(x, y + c);
         p.cubic_to(x, y + k, x + k, y, x + c, y);
         p.close();
-        self.path(p, width, color);
+        p
     }
 
+    /// A line through `points`.
     pub fn line(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
         let mut p = PathBuilder::new();
         for (i, (x, y)) in points.iter().map(|(x, y)| (x * self.scale, y * self.scale)).enumerate() {
@@ -232,6 +299,7 @@ impl Painter {
         });
     }
 
+    /// A picture that fills `r`.
     pub fn image(&mut self, image: &Image, r: Rect) {
         let e = self.edges(r);
         if let Some(sizes) = &image.sizes {
@@ -253,7 +321,7 @@ impl Painter {
             let y = y as u32 * from.height() / h as u32;
             if let Some(new) = from.pixel(x, y).filter(|c| c.alpha() > 127) {
                 let c = new.demultiply();
-                *p = solid(u32::from_be_bytes([0, c.red(), c.green(), c.blue()]));
+                *p = solid(Color([c.red(), c.green(), c.blue()]));
             }
         });
     }
@@ -280,23 +348,6 @@ impl Painter {
             let (r, g, b) =
                 (part(new.red(), p.red()), part(new.green(), p.green()), part(new.blue(), p.blue()));
             *p = PremultipliedColorU8::from_rgba(r, g, b, 255).expect("solid colour");
-        });
-    }
-
-    /// `side` by `side` squares, true for dark, with a light border of four
-    /// squares around them. Every square is the same number of whole pixels.
-    pub(crate) fn squares(&mut self, cells: &[bool], side: usize, r: Rect) {
-        let all = side as i32 + 8;
-        let size = (r.w.min(r.h) * self.scale).round() as i32;
-        let one = (size / all).max(1);
-        let e = self.edges(r);
-        // What is left over goes around the border.
-        let (x, y) = (e[0] + (size - one * all) / 2, e[1] + (size - one * all) / 2);
-        let (light, dark) = (solid(0xffffff), solid(0x000000));
-        self.each([x, y, x + one * all, y + one * all], |p, x, y| {
-            let (x, y) = (x / one - 4, y / one - 4);
-            let inside = (0..side as i32).contains(&x) && (0..side as i32).contains(&y);
-            *p = if inside && cells[y as usize * side + x as usize] { dark } else { light };
         });
     }
 
@@ -333,6 +384,11 @@ impl Painter {
         self.each(e, |p, _, y| *p = mix(*p, color, y as u32 * 221 / h));
     }
 
+    pub(crate) fn text_height(&mut self, text: &str, w: f32, style: Style) -> f32 {
+        self.text.layout(text, &style, self.scale, Some(w.max(1.0))).height() / self.scale
+    }
+
+    /// How wide the text is in one line.
     pub fn text_width(&mut self, text: &str, style: Style) -> f32 {
         self.text.layout(text, &style, self.scale, None).full_width() / self.scale
     }
@@ -391,13 +447,13 @@ impl Painter {
 }
 
 fn solid(color: Color) -> PremultipliedColorU8 {
-    let [_, r, g, b] = color.to_be_bytes();
+    let Color([r, g, b]) = color;
     PremultipliedColorU8::from_rgba(r, g, b, 255).expect("solid colour")
 }
 
 /// `strength` goes from 0 to 255. What is below is always solid.
 fn mix(old: PremultipliedColorU8, color: Color, strength: u32) -> PremultipliedColorU8 {
-    let [_, r, g, b] = color.to_be_bytes();
+    let Color([r, g, b]) = color;
     let part = |new: u8, old: u8| {
         ((u32::from(new) * strength + u32::from(old) * (255 - strength) + 127) / 255) as u8
     };

@@ -1,10 +1,8 @@
 //! Waking, closing, dialogs, disabled widgets, undo, scroll bars and keys.
 
-mod common;
-
-use accesskit::{Action, ActionData, Role};
-use common::*;
-use peechy::{Command, Event, Headless, Image, Item, Key, Mods, Theme, TitleBar, Ui};
+use super::*;
+use crate::Item;
+use crate::ui::Command;
 use std::time::Duration;
 
 // ---- Waking --------------------------------------------------------------
@@ -12,7 +10,7 @@ use std::time::Duration;
 #[test]
 fn many_wakes_count_as_one() {
     let mut waker = None;
-    let mut ui = Headless::new(200.0, 100.0, 1.0, Theme::pixel());
+    let mut ui = Headless::new(Window::new("App").size(200.0, 100.0), 1.0);
     ui.draw(|ui| waker = Some(ui.waker()));
     let waker = waker.unwrap();
     let threads: Vec<_> = (0..4)
@@ -45,14 +43,6 @@ struct Doc {
 }
 
 fn doc(s: &mut Doc, ui: &mut Ui) {
-    let icon = Image::from_png(include_bytes!("../examples/demo/logo.png")).unwrap();
-    let bar = TitleBar {
-        icon: &icon,
-        name: "Doc",
-        menu: &["One", "Two"],
-        buttons: ["Min", "Max", "Back", "Close"],
-    };
-    ui.title_bar(&bar, &mut 0);
     if ui.closing() {
         s.asked += 1;
         if s.changed {
@@ -62,8 +52,9 @@ fn doc(s: &mut Doc, ui: &mut Ui) {
     }
     if s.asking {
         let mut stay = false;
-        let escape = ui.dialog("Leave?", "It is not saved.", |ui| {
-            ui.row_of(2, |ui| {
+        let escape = ui.dialog("Leave?", |ui| {
+            ui.text("It is not saved.");
+            ui.columns(2, |ui| {
                 if ui.danger("Leave") {
                     ui.close();
                 }
@@ -76,7 +67,7 @@ fn doc(s: &mut Doc, ui: &mut Ui) {
 
 #[test]
 fn the_app_can_say_no_to_closing() {
-    let mut t = Test::new(600.0, 400.0, Doc::default(), doc);
+    let mut t = Test::framed(600.0, 400.0, Doc::default(), doc);
     t.event(Event::Close);
     assert_eq!(t.ui.commands(), [Command::Close]);
     assert_eq!(t.s.asked, 1);
@@ -102,8 +93,8 @@ fn the_app_can_say_no_to_closing() {
 
 #[test]
 fn the_window_buttons_work_behind_a_dialog() {
-    let mut t = Test::new(600.0, 400.0, Doc { changed: true, ..Default::default() }, doc);
-    let (minimize, close) = (t.middle("Min"), t.middle("Close"));
+    let mut t = Test::framed(600.0, 400.0, Doc { changed: true, ..Default::default() }, doc);
+    let (minimize, close) = (t.middle("Minimize"), t.middle("Close"));
     t.event(Event::Close);
     t.ui.commands();
     t.click_at(minimize);
@@ -126,25 +117,20 @@ struct Page {
 }
 
 fn page(s: &mut Page, ui: &mut Ui) {
-    ui.scroll("Page", |ui| {
-        s.clicks += u32::from(ui.button("Before"));
-        s.open |= ui.button("Open");
-        ui.switch("Switch", "", &mut s.on);
-        ui.text_field("Behind", &mut s.text, "");
-        ui.space(600.0);
-    });
+    s.clicks += u32::from(ui.button("Before"));
+    s.open |= ui.button("Open");
     if s.open {
-        let escape = ui.dialog("Rename", "Others see this name.", |ui| {
-            ui.text_field("Name", &mut s.name, "");
-            ui.space(12.0);
-            ui.row_of(2, |ui| {
+        let escape = ui.dialog("Rename", |ui| {
+            ui.text("Others see this name.");
+            ui.text_field("Name", &mut s.name);
+            ui.columns(2, |ui| {
                 s.second |= ui.button("More");
                 if ui.primary("Save") {
                     s.open = false;
                 }
             });
             if s.second {
-                let escape = ui.dialog("Sure?", "", |ui| {
+                let escape = ui.dialog("Sure?", |ui| {
                     if ui.primary("Yes") {
                         s.second = false;
                     }
@@ -157,11 +143,15 @@ fn page(s: &mut Page, ui: &mut Ui) {
             s.open = false;
         }
     }
+    // Also after the dialog, which is still on top.
+    ui.switch("Switch", &mut s.on);
+    ui.text_field("Behind", &mut s.text);
+    ui.space(600.0);
 }
 
 #[test]
 fn a_dialog_keeps_the_focus_and_gives_it_back() {
-    let mut t = Test::new(600.0, 400.0, Page::default(), page);
+    let mut t = Test::framed(600.0, 400.0, Page::default(), page);
     t.key(Key::Tab, NONE);
     t.key(Key::Tab, NONE);
     assert_eq!(t.focus(), "Open");
@@ -185,7 +175,7 @@ fn a_dialog_keeps_the_focus_and_gives_it_back() {
 
 #[test]
 fn nothing_behind_a_dialog_can_be_used() {
-    let mut t = Test::new(600.0, 400.0, Page::default(), page);
+    let mut t = Test::framed(600.0, 400.0, Page::default(), page);
     // Low enough to be beside the dialog.
     let before = t.middle("Before");
     let ids = ["Before", "Switch", "Behind"].map(|n| t.find(n).unwrap().0);
@@ -205,18 +195,18 @@ fn nothing_behind_a_dialog_can_be_used() {
     t.key(Key::PageDown, NONE);
     t.s.open = false;
     t.draw();
-    assert_eq!(t.node("Page").scroll_y(), Some(0.0));
+    assert_eq!(t.page().scroll_y(), Some(0.0));
     t.click("Before");
     assert_eq!(t.s.clicks, 1);
 }
 
 #[test]
 fn a_screen_reader_sees_only_the_dialog() {
-    let mut t = Test::new(600.0, 400.0, Page { open: true, ..Default::default() }, page);
+    let mut t = Test::framed(600.0, 400.0, Page { open: true, ..Default::default() }, page);
     let dialog = t.node("Rename");
     assert_eq!((dialog.role(), dialog.is_modal()), (Role::Dialog, true));
     assert_eq!(dialog.description(), Some("Others see this name."));
-    assert!(t.find("Before").is_none() && t.find("Page").is_none());
+    assert!(t.find("Before").is_none() && t.ui.tree().nodes.iter().all(|n| n.1.role() != Role::ScrollView));
     let reader = accesskit_consumer::Tree::new(t.ui.tree(), true);
     assert_eq!(reader.state().active_dialog().unwrap().label().as_deref(), Some("Rename"));
 
@@ -229,7 +219,7 @@ fn a_screen_reader_sees_only_the_dialog() {
 
 #[test]
 fn a_dialog_can_open_another() {
-    let mut t = Test::new(600.0, 400.0, Page { open: true, ..Default::default() }, page);
+    let mut t = Test::framed(600.0, 400.0, Page { open: true, ..Default::default() }, page);
     t.key(Key::Tab, NONE);
     t.key(Key::Enter, NONE);
     assert_eq!(t.focus(), "Yes");
@@ -251,7 +241,7 @@ fn a_dialog_can_open_another() {
 fn a_dialog_fits_in_every_window() {
     for (w, h) in [(1.0, 1.0), (40.0, 30.0), (200.0, 120.0), (320.0, 160.0), (480.0, 320.0), (2000.0, 90.0)] {
         for scale in [1.0, 1.5, 2.0] {
-            let mut t = Test::new(w, h, Page { open: true, ..Default::default() }, page);
+            let mut t = Test::framed(w, h, Page { open: true, ..Default::default() }, page);
             t.ui.resize(w, h, scale);
             t.draw();
             let b = t.node("Rename").bounds().unwrap();
@@ -264,7 +254,7 @@ fn a_dialog_fits_in_every_window() {
         }
     }
     // All of it can still be reached.
-    let mut t = Test::new(320.0, 160.0, Page { open: true, ..Default::default() }, page);
+    let mut t = Test::framed(320.0, 160.0, Page { open: true, ..Default::default() }, page);
     t.key(Key::Tab, NONE);
     t.key(Key::Tab, NONE);
     assert_eq!(t.focus(), "Save");
@@ -289,10 +279,10 @@ fn form(s: &mut Form, ui: &mut Ui) {
     s.count += u32::from(ui.button("First"));
     ui.enabled(!s.off, |ui| {
         s.count += u32::from(ui.button("Button"));
-        ui.switch("Switch", "", &mut s.on);
-        s.count += u32::from(ui.choice("Row", "Value"));
-        ui.text_field("Field", &mut s.text, "");
-        ui.list("List", 100.0, &[Item { text: "Item", detail: "", ..Default::default() }], &mut s.chosen);
+        ui.switch("Switch", &mut s.on);
+        s.count += u32::from(ui.open_row("Row", "Value"));
+        ui.text_field("Field", &mut s.text);
+        ui.height(100.0).list("List", 1, &mut s.chosen, |_| Item::new("Item"));
     });
     s.count += u32::from(ui.button("Last"));
 }
@@ -338,7 +328,7 @@ fn tab_goes_on_from_a_widget_that_became_disabled() {
 // ---- Undo ----------------------------------------------------------------
 
 fn field(s: &mut String, ui: &mut Ui) {
-    ui.text_field("Field", s, "");
+    ui.text_field("Field", s);
 }
 
 fn typing() -> Test<String> {
@@ -426,52 +416,49 @@ fn undo_works_with_an_input_method_and_a_new_text() {
 // ---- Scroll bar ----------------------------------------------------------
 
 fn long(s: &mut Option<usize>, ui: &mut Ui) {
-    ui.scroll("Page", |ui| {
-        let items: Vec<Item> =
-            (0..50).map(|_| Item { text: "Line", detail: "", ..Default::default() }).collect();
-        ui.list("List", 200.0, &items, s);
-        ui.space(1000.0);
-    });
+    ui.height(200.0).list("List", 50, s, |_| Item::new("Line"));
+    ui.space(1000.0);
 }
 
 #[test]
 fn the_scroll_bar_can_be_dragged_and_clicked() {
-    let mut t = Test::new(400.0, 300.0, None, long);
-    let y = |t: &Test<_>, name: &str| t.node(name).scroll_y().unwrap();
-    let max = t.node("Page").scroll_y_max().unwrap();
-    // Down by half of the free way, and past the end.
-    t.event(Event::Move(393.0, 10.0));
+    let mut t = Test::framed(400.0, 348.0, None, long);
+    let list = |t: &Test<_>| t.node("List").scroll_y().unwrap();
+    let page = |t: &Test<_>| t.page().scroll_y().unwrap();
+    let max = t.page().scroll_y_max().unwrap();
+    // Down by half of the free way, and past the end. The title bar is 48.
+    t.event(Event::Move(393.0, 58.0));
     t.event(Event::Press { clicks: 1 });
     let free = 300.0 - 300.0 * 300.0 / (max + 300.0);
-    t.event(Event::Move(393.0, 10.0 + free as f32 / 2.0));
-    assert!((y(&t, "Page") - max / 2.0).abs() < 1.0);
+    t.event(Event::Move(393.0, 58.0 + free as f32 / 2.0));
+    assert!((page(&t) - max / 2.0).abs() < 1.0);
     // The pointer may leave the bar while it is held.
     t.event(Event::Move(100.0, 5000.0));
-    assert_eq!(y(&t, "Page"), max);
-    t.event(Event::Move(100.0, 10.0));
-    assert_eq!(y(&t, "Page"), 0.0);
+    assert_eq!(page(&t), max);
+    t.event(Event::Move(100.0, 58.0));
+    assert_eq!(page(&t), 0.0);
     t.event(Event::Release);
-    t.event(Event::Move(100.0, 200.0));
-    assert_eq!(y(&t, "Page"), 0.0);
+    t.event(Event::Move(100.0, 248.0));
+    assert_eq!(page(&t), 0.0);
 
     // Below the bar, then above it.
-    t.click_at((393.0, 290.0));
-    assert_eq!(y(&t, "Page"), 252.0);
-    t.click_at((393.0, 2.0));
-    assert_eq!(y(&t, "Page"), 0.0);
+    t.click_at((393.0, 338.0));
+    assert_eq!(page(&t), 252.0);
+    t.click_at((393.0, 50.0));
+    assert_eq!(page(&t), 0.0);
 
     // The bar of the list moves the list, and chooses no line.
     let b = t.node("List").bounds().unwrap();
     t.click_at((b.x1 as f32 - 7.0, b.y1 as f32 - 5.0));
-    assert_eq!((y(&t, "List"), y(&t, "Page"), t.s), (152.0, 0.0, None));
+    assert_eq!((list(&t), page(&t), t.s), (152.0, 0.0, None));
 }
 
 // ---- Theme and keys ------------------------------------------------------
 
 #[test]
 fn a_chosen_row_stays_inside_round_corners() {
-    let theme = Theme::plain();
-    let back = theme.back.to_be_bytes();
+    let theme = Theme::light();
+    let back = theme.back.0;
     let mut t = Test::themed(400.0, 300.0, theme, Some(0), long);
     t.draw();
     let b = t.node("List").bounds().unwrap();
@@ -479,9 +466,9 @@ fn a_chosen_row_stays_inside_round_corners() {
         let i = (y as usize * 400 + x as usize) * 4;
         t.ui.pixels().2[i..i + 3].to_vec()
     };
-    assert_eq!(pixel(b.x0, b.y0), back[1..]);
-    assert_eq!(pixel(b.x0 + 1.0, b.y0), back[1..]);
-    assert_ne!(pixel(b.x0 + 1.0, b.y0 + 20.0), back[1..]);
+    assert_eq!(pixel(b.x0, b.y0), back);
+    assert_eq!(pixel(b.x0 + 1.0, b.y0), back);
+    assert_ne!(pixel(b.x0 + 1.0, b.y0 + 20.0), back);
 }
 
 #[test]
@@ -492,7 +479,7 @@ fn a_key_keeps_the_focus_when_the_text_changes() {
         s.1 ^= pressed;
         ui.button("Other");
     }
-    for (keyed, focus) in [(true, "Stop"), (false, "peechy")] {
+    for (keyed, focus) in [(true, "Stop"), (false, "App")] {
         let mut t = Test::new(300.0, 200.0, (keyed, false), screen);
         t.key(Key::Tab, NONE);
         t.key(Key::Enter, NONE);

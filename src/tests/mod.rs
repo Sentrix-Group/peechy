@@ -1,12 +1,18 @@
-//! Shared by the tests. Not every file uses all of it.
-#![allow(dead_code)]
+//! Tests that look inside, and what they share.
 
-use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, TreeId};
-use peechy::{Event, Headless, Key, Mods, Theme, Ui};
+mod layout;
+mod more;
+mod parts;
+mod ui;
 
-pub const NONE: Mods = Mods { shift: false, command: false, word: false, alt: false };
-pub const SHIFT: Mods = Mods { shift: true, ..NONE };
-pub const CTRL: Mods = Mods { command: true, word: true, ..NONE };
+use crate::headless::Headless;
+use crate::test::{Key, Mods};
+use crate::{Event, Theme, Ui, Window};
+use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Role, TreeId};
+
+pub const NONE: Mods = Mods::NONE;
+pub const SHIFT: Mods = Mods::SHIFT;
+pub const CTRL: Mods = Mods::CTRL;
 
 /// A state, its screen, and a window that is not there.
 pub struct Test<S> {
@@ -20,8 +26,18 @@ impl<S> Test<S> {
         Self::themed(w, h, Theme::pixel(), s, screen)
     }
 
+    /// With the title bar and the page.
+    pub fn framed(w: f32, h: f32, s: S, screen: fn(&mut S, &mut Ui)) -> Self {
+        let ui = Headless::new(Window::new("App").size(w, h).theme(Theme::pixel()), 1.0);
+        let mut new = Self { ui, s, screen };
+        new.draw();
+        new
+    }
+
     pub fn themed(w: f32, h: f32, theme: Theme, s: S, screen: fn(&mut S, &mut Ui)) -> Self {
-        let mut new = Self { ui: Headless::new(w, h, 1.0, theme), s, screen };
+        let mut ui = Headless::new(Window::new("App").size(w, h).theme(theme), 1.0);
+        ui.ui.frame = false;
+        let mut new = Self { ui, s, screen };
         new.draw();
         new
     }
@@ -73,6 +89,11 @@ impl<S> Test<S> {
 
     pub fn ask(&mut self, target_node: NodeId, action: Action, data: Option<ActionData>) {
         self.event(Event::Access(ActionRequest { action, target_tree: TreeId::ROOT, target_node, data }));
+    }
+
+    /// The part that scrolls, without its own name.
+    pub fn page(&self) -> Node {
+        self.ui.tree().nodes.into_iter().rev().find(|n| n.1.role() == Role::ScrollView).expect("a page").1
     }
 
     pub fn focus(&self) -> String {

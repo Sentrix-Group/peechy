@@ -1,8 +1,12 @@
 //! Text fields of one line and of several. The cursor, the selection and
 //! letters of several code points are handled by the editor of parley.
 
-use crate::ui::{Kind, Pointer};
-use crate::{Event, Id, Key, Mods, Rect, Style, Ui};
+use crate::layout::Gap;
+use crate::ui::{Id, Kind, Pointer};
+use crate::{
+    Event, Rect, Style, Ui,
+    test::{Key, Mods},
+};
 use accesskit::{Action, ActionData, NodeId, Role, TextDirection, TextPosition, TextSelection};
 use parley::{Affinity, Cursor, Generation, OverflowWrap, PlainEditor, PlainEditorDriver, StyleProperty};
 use std::{ops::Range, rc::Rc, time::Duration};
@@ -93,26 +97,30 @@ fn clean(text: &str, tall: bool) -> String {
 }
 
 impl Ui {
-    /// One line of text. Changes `value` itself, and is true when it was just
-    /// changed. `hint` is shown while the field is empty.
-    pub fn text_field(&mut self, name: &str, value: &mut String, hint: &str) -> bool {
-        let h = self.theme.button_height;
-        self.any_field(name, value, hint, h, false)
+    /// One line of text, with its name above it. Changes `value` itself, and
+    /// is true when it was just changed.
+    pub fn text_field(&mut self, name: &str, value: &mut String) -> bool {
+        self.any_field(name, value, false)
     }
 
-    /// Text of several lines in a place of `h` points high. It wraps and
-    /// scrolls. Enter makes a new line, and Tab leaves the field.
-    pub fn text_area(&mut self, name: &str, value: &mut String, hint: &str, h: f32) -> bool {
-        self.any_field(name, value, hint, h, true)
+    /// Text of several lines, 120 points high unless [`Ui::height`] says
+    /// something else. It wraps and scrolls. Enter makes a new line, and Tab
+    /// leaves the field. Changes `value` itself, and is true when it was just
+    /// changed.
+    pub fn text_area(&mut self, name: &str, value: &mut String) -> bool {
+        self.any_field(name, value, true)
     }
 
-    fn any_field(&mut self, name: &str, value: &mut String, hint: &str, h: f32, tall: bool) -> bool {
+    fn any_field(&mut self, name: &str, value: &mut String, tall: bool) -> bool {
+        self.begin(Gap::Block, None);
+        let hint = self.now.hint.take().unwrap_or_default();
         let t = self.theme.clone();
         let label = self.take(26.0);
         let bold = Style::new(t.text_size, t.text).weight(700.0);
         self.paint.text(name, Rect { h: 20.0, ..label }, bold);
-        let r = self.take(h);
         let id = self.id("field", name);
+        let h = if tall { self.height_of(id, 120.0) } else { t.button_height };
+        let r = self.take(h);
         self.focusable(id, r, Kind::Other);
         self.spot(id, r, Some(id), Pointer::Text);
         let inner = Rect::new(r.x + 14.0, r.y, (r.w - 28.0).max(1.0), r.h);
@@ -202,7 +210,7 @@ impl Ui {
         if changed {
             *value = field.editor.text().to_string();
         }
-        self.draw_field(id, name, r, inner, &mut field, hint, show);
+        self.draw_field(id, name, r, inner, &mut field, &hint, show);
         self.fields.insert(id, field);
         changed
     }

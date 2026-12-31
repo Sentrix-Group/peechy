@@ -1,26 +1,27 @@
-use crate::ui::Clipboard;
-use crate::{Command, Event, Key, Mods, Theme, Ui, Waker};
+use crate::ui::{Clipboard, Command, Id};
+use crate::{Event, Ui, Waker, Window};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{path::Path, sync::Arc, time::Duration};
 
-/// A screen without a window, for tests and pictures.
-pub struct Headless {
-    ui: Ui,
+/// A screen without a window.
+pub(crate) struct Headless {
+    pub ui: Ui,
     wakes: Arc<AtomicUsize>,
 }
 
 impl Headless {
-    /// `w` and `h` are in points.
-    pub fn new(w: f32, h: f32, scale: f32, theme: Theme) -> Self {
+    pub fn new(window: Window, scale: f32) -> Self {
+        let (w, h) = window.size;
         let wakes = Arc::new(AtomicUsize::new(0));
         let count = wakes.clone();
         let waker = Waker::new(move || _ = count.fetch_add(1, Ordering::Relaxed));
-        let ui = Ui::new("peechy", theme, Clipboard::Memory(String::new()), waker);
+        let ui = Ui::new(window, Clipboard::Memory(String::new()), waker);
         let mut new = Self { ui, wakes };
         new.resize(w, h, scale);
         new
     }
 
+    /// `w` and `h` are in points.
     pub fn resize(&mut self, w: f32, h: f32, scale: f32) {
         self.ui.resize((w * scale).round() as u32, (h * scale).round() as u32, scale);
     }
@@ -35,16 +36,8 @@ impl Headless {
         self.ui.draw(&mut screen);
     }
 
-    pub fn click(&mut self, x: f32, y: f32, mut screen: impl FnMut(&mut Ui)) {
-        for e in [Event::Move(x, y), Event::Press { clicks: 1 }, Event::Release] {
-            self.event(e, &mut screen);
-        }
-        self.draw(screen);
-    }
-
-    pub fn key(&mut self, key: Key, mods: Mods, mut screen: impl FnMut(&mut Ui)) {
-        self.event(Event::Key { key, mods, repeat: false }, &mut screen);
-        self.draw(screen);
+    pub fn reveal(&mut self, id: Id) {
+        self.ui.bring(id);
     }
 
     /// Moves the clock.

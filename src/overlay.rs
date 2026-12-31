@@ -1,16 +1,11 @@
-//! What is drawn over the screen for a moment: context menus and tooltips.
-//! Both belong to the widget that was added last.
+//! What is drawn over the screen for a moment: dialogs, context menus and
+//! tooltips. The last two belong to the widget that was added last.
 
-use crate::ui::{Kind, Pointer};
-use crate::{Event, Id, Key, Rect, Style, Ui};
+use crate::layout::Gap;
+use crate::ui::{FADE, Id, Kind, Pointer};
+use crate::{Event, Rect, Style, Ui, test::Key};
 use accesskit::{Action, HasPopup, Node, NodeId, Role};
 use std::time::Duration;
-
-/// A line of a context menu.
-pub struct MenuItem<'a> {
-    pub text: &'a str,
-    pub enabled: bool,
-}
 
 /// The context menu that is open.
 pub(crate) struct Menu {
@@ -25,6 +20,14 @@ pub(crate) struct Menu {
     pub used: bool,
     /// A key moved it, so the active line has to come into view.
     follow: bool,
+    /// Opened with a key, so it starts on its first line.
+    first: bool,
+}
+
+/// The buttons in a context menu while the app names them.
+pub(crate) struct Lines {
+    items: Vec<(String, bool)>,
+    chosen: Option<(usize, String)>,
 }
 
 impl Menu {
@@ -41,7 +44,7 @@ impl Menu {
     /// The next line that can be chosen, from the top again after the last.
     fn step(&self, down: bool) -> Option<usize> {
         let n = self.items.len();
-        let from = self.active.unwrap_or(if down { n - 1 } else { 0 });
+        let from = self.active.unwrap_or(if down { n.saturating_sub(1) } else { 0 });
         (1..=n).map(|d| (from + if down { d } else { n - d }) % n).find(|i| self.items[*i].1)
     }
 }
@@ -71,13 +74,133 @@ fn place(node: &Node) -> Rect {
 }
 
 impl Ui {
+    /// Shows a dialog in the middle of the window while it is called. Until
+    /// then nothing else can be used. True when Escape was pressed; the app
+    /// decides what that means.
+    ///
+    /// ```no_run
+    /// # let (mut open, mut name) = (true, String::new());
+    /// # peechy::run("Dialog", move |ui| {
+    /// if open {
+    ///     let escape = ui.dialog("New name", |ui| {
+    ///         ui.text_field("Name", &mut name);
+    ///         if ui.primary("Save") {
+    ///             open = false;
+    ///         }
+    ///     });
+    ///     open &= !escape;
+    /// }
+    /// # }).unwrap();
+    /// ```
+    pub fn dialog(&mut self, title: &str, body: impl FnOnce(&mut Ui)) -> bool {
+        let t = self.theme.clone();
+        let window = self.window();
+        let top = self.title.map_or(0.0, |r| r.bottom()).min(window.h);
+        let room = Rect::new(0.0, top, window.w, window.h - top);
+        self.now = std::mem::take(&mut self.next);
+        let id = self.id("dialog", title);
+        self.dialogs.push(id);
+
+        // As high as its content was the last time, if there is room.
+        let w = 430f32.min(room.w - 32.0).max(room.w.min(200.0));
+        let most = if room.h > 160.0 { room.h - 24.0 } else { room.h };
+        let content = self.heights.get(&id).copied().unwrap_or(0.0);
+        let h = content.min(most);
+        let r = Rect::new(((room.w - w) / 2.0).round(), top + ((room.h - h) / 2.0).round(), w, h);
+
+        let outside = (self.inside.replace(id), self.behind, self.disabled, self.flow.take(), self.prev);
+        let (clip, region) = (self.clip, self.region.take());
+        self.disabled = false;
+        self.set_clip(window);
+        let layer = self.paint.begin_layer();
+        self.paint.round(r, t.radius, None, t.panel);
+        self.behind = t.panel;
+
+        let mut node = self.node(Role::Dialog, title, r);
+        node.set_modal();
+        let stops = self.order.len();
+        let area = self.begin_region(id, r, FADE);
+        self.open_node(id, node);
+        let pad = t.padding.min(w / 8.0);
+        let start = r.y - self.scroll_of(id);
+        self.area = Rect::new(r.x + pad, start + pad, (r.w - 2.0 * pad).max(0.0), f32::MAX);
+        self.title_lines(title, 2);
+        self.prev = Gap::Title;
+        body(self);
+        let content = self.area.y - start + pad;
+        self.heights.insert(id, content);
+        // With only buttons it is a question.
+        if self.order[stops..].iter().all(|o| o.kind != Kind::Other) {
+            self.edit_node(|n| n.set_role(Role::AlertDialog));
+        }
+        self.end_region(area, content);
+        self.close_node();
+        self.paint.round(r, t.radius, Some(1.0), t.border);
+        self.paint.end_layer(layer, r, t.radius, room, t.shade);
+
+        let escape = self.live() && matches!(self.event, Some(Event::Key { key: Key::Escape, .. }));
+        if escape {
+            self.event = None;
+        }
+        (self.inside, self.behind, self.disabled, self.flow, self.prev) = outside;
+        self.region = region;
+        self.set_clip(clip);
+        escape
+    }
+
+    /// A dialog with a question and two buttons. Gives true for `yes`, and
+    /// false for `no` or Escape. Until then it gives nothing.
+    ///
+    /// ```no_run
+    /// # let mut asking = true;
+    /// # peechy::run("Question", move |ui| {
+    /// if asking && let Some(yes) = ui.ask("Quit?", "The copy is not ready.", "Quit", "Stay") {
+    ///     asking = false;
+    ///     if yes {
+    ///         ui.close();
+    ///     }
+    /// }
+    /// # }).unwrap();
+    /// ```
+    pub fn ask(&mut self, title: &str, text: &str, yes: &str, no: &str) -> Option<bool> {
+        let mut answer = None;
+        let escape = self.dialog(title, |ui| {
+            ui.text(text);
+            ui.space(24.0);
+            ui.columns(2, |ui| {
+                if ui.button(no) {
+                    answer = Some(false);
+                }
+                if ui.primary(yes) {
+                    answer = Some(true);
+                }
+            });
+        });
+        if escape { Some(false) } else { answer }
+    }
+
     /// A menu for the widget before it, on a right click, Shift+F10 or the
-    /// menu key. Gives the line that was just chosen.
-    pub fn context_menu(&mut self, items: &[MenuItem]) -> Option<usize> {
-        let (owner, node) = self.nodes.last_mut()?;
+    /// menu key. The buttons in `body` are its lines.
+    ///
+    /// ```no_run
+    /// # let mut text = String::new();
+    /// # peechy::run("Menu", move |ui| {
+    /// ui.text_area("Text", &mut text);
+    /// ui.context_menu(|ui| {
+    ///     if ui.button("Copy all") {
+    ///         ui.copy(&text);
+    ///     }
+    ///     if ui.enabled(!text.is_empty(), |ui| ui.button("Clear")) {
+    ///         text.clear();
+    ///     }
+    /// });
+    /// # }).unwrap();
+    /// ```
+    pub fn context_menu(&mut self, body: impl FnOnce(&mut Ui)) {
+        let Some((owner, node)) = self.nodes.last_mut() else { return };
         let owner = *owner;
-        if node.is_disabled() || items.is_empty() {
-            return None;
+        if node.is_disabled() || self.lines.is_some() {
+            return;
         }
         node.add_action(Action::ShowContextMenu);
         node.set_has_popup(HasPopup::Menu);
@@ -103,18 +226,17 @@ impl Ui {
                     id: NodeId(owner.0 ^ (1 << 61)),
                     at,
                     rect: Rect::default(),
-                    active: items.iter().position(|i| i.enabled).filter(|_| by_key),
+                    active: None,
                     items: Vec::new(),
                     name,
                     used: false,
                     follow: false,
+                    first: by_key,
                 });
             }
         }
 
-        let mut m = self.menu.take_if(|m| m.owner == owner)?;
-        m.items = items.iter().map(|i| (i.text.to_owned(), i.enabled)).collect();
-        m.active = m.active.filter(|i| items.get(*i).is_some_and(|i| i.enabled));
+        let Some(mut m) = self.menu.take_if(|m| m.owner == owner) else { return };
         m.used = true;
         let (mut chosen, mut open) = (None, true);
         // Not yet for the event that opened it.
@@ -135,17 +257,51 @@ impl Ui {
                     self.event = None;
                 }
                 Some(Event::Release | Event::Access(_)) => {
-                    chosen =
-                        (0..items.len()).find(|i| items[*i].enabled && self.always_activated(m.item(*i)));
+                    chosen = (0..m.items.len()).find(|i| m.items[*i].1 && self.always_activated(m.item(*i)));
                 }
                 _ => {}
             }
         }
-        if open && chosen.is_none() {
+        let chosen = chosen.map(|i| (i, m.items[i].0.clone()));
+        let done = chosen.is_some();
+        m.items = self.menu_lines(body, chosen);
+        m.active = m.active.filter(|i| m.items.get(*i).is_some_and(|i| i.1));
+        if std::mem::take(&mut m.first) {
+            m.active = m.step(true);
+        }
+        if open && !done && !m.items.is_empty() {
             self.dialogs.push(m.id);
             self.menu = Some(m);
         }
-        chosen
+    }
+
+    /// Lets the app name the lines. Whatever else it adds is left out.
+    fn menu_lines(
+        &mut self,
+        body: impl FnOnce(&mut Ui),
+        chosen: Option<(usize, String)>,
+    ) -> Vec<(String, bool)> {
+        self.lines = Some(Lines { items: Vec::new(), chosen });
+        let before = (self.area, self.flow.take(), self.prev, self.paint.on);
+        let count = (self.nodes.len(), self.spots.len(), self.order.len());
+        self.paint.on = false;
+        body(self);
+        (self.area, self.flow, self.prev, self.paint.on) = before;
+        self.nodes.truncate(count.0);
+        self.spots.truncate(count.1);
+        self.order.truncate(count.2);
+        self.lines.take().map(|l| l.items).unwrap_or_default()
+    }
+
+    /// A button in a context menu.
+    pub(crate) fn menu_line(&mut self, text: &str) -> bool {
+        self.next = Default::default();
+        let on = !self.disabled;
+        let Some(l) = &mut self.lines else { return false };
+        // Not when another line is at this place now.
+        let hit = l.chosen.as_ref().is_some_and(|(i, was)| *i == l.items.len() && was == text);
+        l.items.push((text.to_owned(), on));
+        hit && on
     }
 
     /// Explains the widget before it, after the pointer or the focus rested
@@ -178,8 +334,9 @@ impl Ui {
     pub(crate) fn overlays(&mut self) {
         self.disabled = false;
         self.region = None;
-        self.row = None;
+        self.flow = None;
         self.set_clip(self.window());
+        self.paint.flatten();
         self.behind = self.theme.panel;
         // A dialog that opened later takes its place.
         if let Some(m) = self.menu.take_if(|m| m.used && self.dialogs.last() == Some(&m.id)) {

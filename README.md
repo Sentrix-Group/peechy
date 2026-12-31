@@ -21,6 +21,7 @@ readers.
 ## Try it
 
 ```
+cargo run --release --example hello
 cargo run --release --example demo
 cargo run --release --example demo -- --plain
 ```
@@ -30,16 +31,22 @@ The demo looks like the settings of srsendd. It sends nothing.
 ## Example
 
 ```rust
-let mut sound = true;
-let window = peechy::Window::new("Example", 760.0, 560.0);
-peechy::run(window, peechy::Theme::pixel(), move |ui| {
-    ui.heading("Settings");
-    ui.switch("Sound", "", &mut sound);
-    if ui.primary("Close") {
-        ui.close();
-    }
-})
+fn main() -> peechy::Result {
+    let mut name = String::new();
+    let mut greeting = String::new();
+    peechy::run("Hello", move |ui| {
+        ui.title("Hello");
+        ui.text_field("Your name", &mut name);
+        if ui.primary("Greet") {
+            greeting = format!("Hello, {name}!");
+        }
+        ui.status(&greeting);
+    })
+}
 ```
+
+The window gets its title bar, padding and scrolling by itself. There are more in
+[examples](examples): settings, a list with notes, and copying in the background.
 
 Your app keeps its own state. peechy only remembers the focus, the scroll
 position and the text cursor.

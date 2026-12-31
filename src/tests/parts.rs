@@ -1,16 +1,15 @@
-//! Text of several lines, pictures, codes, context menus and tooltips.
+//! Text of several lines, pictures, context menus and tooltips.
 
-mod common;
-
-use accesskit::{Action, ActionData, NodeId, Role, TextPosition, TextSelection};
-use common::*;
-use peechy::{Command, Event, Image, Item, Key, MenuItem, Mods, Theme, Ui};
+use super::*;
+use crate::ui::Command;
+use crate::{Image, Item};
+use accesskit::{TextPosition, TextSelection};
 use std::time::Duration;
 
 // ---- Text of several lines -----------------------------------------------
 
 fn area(s: &mut String, ui: &mut Ui) {
-    ui.text_area("Text", s, "Write here", 120.0);
+    ui.hint("Write here").text_area("Text", s);
     ui.button("After");
 }
 
@@ -234,7 +233,7 @@ fn a_screen_reader_reads_and_changes_lines() {
 #[test]
 fn a_text_area_can_be_disabled_and_tiny() {
     fn off(s: &mut String, ui: &mut Ui) {
-        ui.enabled(false, |ui| ui.text_area("Text", s, "", 60.0));
+        ui.enabled(false, |ui| ui.height(60.0).text_area("Text", s));
     }
     let mut t = Test::new(300.0, 100.0, "a\nb\nc\nd\ne\nf\ng".into(), off);
     t.click("Text");
@@ -267,7 +266,7 @@ fn pixel<S>(t: &Test<S>, x: u32, y: u32) -> [u8; 3] {
 #[test]
 fn a_picture_gets_smaller_smoothly() {
     fn screen(s: &mut Image, ui: &mut Ui) {
-        ui.image(s, "Dots", 50.0);
+        ui.height(50.0).image("Dots", s);
     }
     let t = Test::new(300.0, 200.0, dots(400, 200, 255), screen);
     let b = t.node("Dots").bounds().unwrap();
@@ -277,7 +276,7 @@ fn a_picture_gets_smaller_smoothly() {
     for (x, y) in [(0, 0), (50, 25), (99, 49)] {
         assert_eq!(pixel(&t, x, y), [128; 3]);
     }
-    let back = Theme::pixel().back as u8;
+    let back = Theme::pixel().back.0[2];
     assert_eq!(pixel(&t, 100, 10), [back; 3]);
     // White that is not there lets the back through.
     let t = Test::new(300.0, 200.0, dots(400, 200, 0), screen);
@@ -299,8 +298,9 @@ fn a_picture_needs_the_right_number_of_bytes() {
 #[test]
 fn pictures_in_a_list_stay_the_same_while_it_scrolls() {
     fn screen(s: &mut Image, ui: &mut Ui) {
-        let line = |i: usize| Item { text: "Line", image: (i != 1).then_some(&*s), ..Default::default() };
-        ui.list("List", 200.0, &(0..100).map(line).collect::<Vec<_>>(), &mut None);
+        ui.height(200.0).list("List", 100, &mut None, |i| {
+            if i == 1 { Item::new("Line") } else { Item::new("Line").image(s) }
+        });
     }
     let grey = Image::from_rgba(80, 80, &[128, 128, 128, 255].repeat(6400)).unwrap();
     let mut t = Test::new(300.0, 200.0, grey, screen);
@@ -318,47 +318,6 @@ fn pictures_in_a_list_stay_the_same_while_it_scrolls() {
     }
 }
 
-// ---- Codes ---------------------------------------------------------------
-
-#[test]
-fn a_code_has_sharp_squares_and_an_even_border() {
-    // Not a real code. The corners are dark, to find the edges.
-    const SIDE: usize = 21;
-    fn cell(x: usize, y: usize) -> bool {
-        (x * 7 + y * 5).is_multiple_of(3) || (x.is_multiple_of(20) && y.is_multiple_of(20))
-    }
-    fn screen(_: &mut (), ui: &mut Ui) {
-        let cells: Vec<bool> = (0..SIDE * SIDE).map(|i| cell(i % SIDE, i / SIDE)).collect();
-        ui.space(3.3);
-        ui.code(&cells, "A code", 200.0);
-        // Not a square, so there is nothing to draw.
-        ui.code(&cells[1..], "Broken", 200.0);
-    }
-    for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
-        let mut t = Test::new(300.0, 300.0, (), screen);
-        t.ui.resize(300.0, 300.0, scale);
-        t.draw();
-        assert_eq!(t.node("A code").role(), Role::Image);
-        assert!(t.find("Broken").is_none());
-        let (w, h, _) = t.ui.pixels();
-        let back = pixel(&t, w - 1, h - 1);
-        let light: Vec<_> =
-            (0..w * h).map(|i| (i % w, i / w)).filter(|p| pixel(&t, p.0, p.1) != back).collect();
-        let (x0, y0) = light[0];
-        let (x1, y1) = *light.last().unwrap();
-        let all = x1 + 1 - x0;
-        assert_eq!((all, all % 29), (y1 + 1 - y0, 0), "at {scale}");
-        let one = all / 29;
-        assert_eq!(one, (200.0 * scale) as u32 / 29);
-        for (x, y) in light {
-            let (cx, cy) = (((x - x0) / one) as usize, ((y - y0) / one) as usize);
-            let inside = (4..25).contains(&cx) && (4..25).contains(&cy);
-            let dark = inside && cell(cx - 4, cy - 4);
-            assert_eq!(pixel(&t, x, y), if dark { [0; 3] } else { [255; 3] }, "{x} {y} at {scale}");
-        }
-    }
-}
-
 // ---- Context menus -------------------------------------------------------
 
 struct Files {
@@ -370,17 +329,18 @@ struct Files {
 }
 
 fn files(s: &mut Files, ui: &mut Ui) {
-    let items: Vec<Item> = s.names.iter().map(|n| Item { text: n, ..Default::default() }).collect();
-    ui.list("Files", 200.0, &items, &mut s.chosen);
-    let line = |text, enabled| MenuItem { text, enabled };
-    let menu = [line("Open", false), line("Copy", true), line("Print", false), line("Remove", true)];
-    if let Some(i) = ui.context_menu(&menu) {
-        s.done.push((i, s.chosen));
-        s.dialog = i == 3;
-    }
+    ui.height(200.0).list("Files", s.names.len(), &mut s.chosen, |i| Item::new(&s.names[i]));
+    ui.context_menu(|ui| {
+        for (i, name) in ["Open", "Copy", "Print", "Remove"].into_iter().enumerate() {
+            if ui.enabled(i % 2 == 1, |ui| ui.button(name)) {
+                s.done.push((i, s.chosen));
+                s.dialog = i == 3;
+            }
+        }
+    });
     s.clicks += u32::from(ui.button("Other"));
     if s.dialog {
-        s.dialog = !ui.dialog("Remove?", "", |ui| _ = ui.primary("Yes"));
+        s.dialog = !ui.dialog("Remove?", |ui| _ = ui.primary("Yes"));
     }
 }
 
@@ -524,7 +484,7 @@ fn a_menu_goes_away_with_its_widget() {
     fn screen(s: &mut bool, ui: &mut Ui) {
         if *s {
             ui.button("Here");
-            ui.context_menu(&[MenuItem { text: "Copy", enabled: true }]);
+            ui.context_menu(|ui| _ = ui.button("Copy"));
         }
         ui.button("Other");
     }
@@ -548,7 +508,7 @@ fn tips(off: &mut bool, ui: &mut Ui) {
     ui.enabled(!*off, |ui| ui.button("Second"));
     ui.tooltip("Explains the second");
     ui.space(60.0);
-    ui.choice("Third", "Value");
+    ui.open_row("Third", "Value");
     ui.tooltip("Explains the third");
 }
 
@@ -560,7 +520,7 @@ fn shows(t: &mut Test<bool>) -> bool {
         ui.space(60.0);
         ui.enabled(!*off, |ui| ui.button("Second"));
         ui.space(60.0);
-        ui.choice("Third", "Value");
+        ui.open_row("Third", "Value");
     });
     plain.draw();
     // Below the first and the second button.
@@ -593,9 +553,7 @@ fn a_tooltip_comes_after_a_pause_and_only_draws_once() {
 fn a_tooltip_goes_away_with_a_click_or_a_key() {
     let mut t = Test::new(400.0, 400.0, false, tips);
     let first = t.middle("First");
-    for e in
-        [Event::Press { clicks: 1 }, Event::Key { key: Key::Escape, mods: Mods::default(), repeat: false }]
-    {
+    for e in [Event::Press { clicks: 1 }, Event::Key { key: Key::Escape, mods: NONE, repeat: false }] {
         t.event(Event::Leave);
         t.event(Event::Move(first.0, first.1));
         t.ui.wait(PAUSE);

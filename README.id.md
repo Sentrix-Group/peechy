@@ -21,6 +21,7 @@ dihubungkan lewat accesskit.
 ## Coba
 
 ```
+cargo run --release --example hello
 cargo run --release --example demo
 cargo run --release --example demo -- --plain
 ```
@@ -30,16 +31,22 @@ Contohnya meniru halaman pengaturan srsendd. Tidak ada yang benar-benar dikirim.
 ## Contoh kode
 
 ```rust
-let mut sound = true;
-let window = peechy::Window::new("Example", 760.0, 560.0);
-peechy::run(window, peechy::Theme::pixel(), move |ui| {
-    ui.heading("Settings");
-    ui.switch("Sound", "", &mut sound);
-    if ui.primary("Close") {
-        ui.close();
-    }
-})
+fn main() -> peechy::Result {
+    let mut name = String::new();
+    let mut greeting = String::new();
+    peechy::run("Hello", move |ui| {
+        ui.title("Hello");
+        ui.text_field("Your name", &mut name);
+        if ui.primary("Greet") {
+            greeting = format!("Hello, {name}!");
+        }
+        ui.status(&greeting);
+    })
+}
 ```
+
+Baris judul, jarak tepi, dan gulirnya sudah otomatis. Contoh lain ada di folder
+[examples](examples): pengaturan, daftar catatan, dan proses di latar belakang.
 
 Data aplikasi tetap dipegang aplikasi. peechy hanya mengingat fokus, posisi
 gulir, dan kursor teks.

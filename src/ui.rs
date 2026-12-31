@@ -2,16 +2,16 @@
 //! screen readers. The widgets are in `widgets.rs` and `field.rs`.
 
 use crate::field::Field;
-use crate::overlay::{Menu, Tip, TipText};
-use crate::{Color, Event, Key, Painter, Rect, Theme, Waker};
+use crate::layout::{Extra, Flow, Gap, Page, hash};
+use crate::overlay::{Lines, Menu, Tip, TipText};
+use crate::{Color, Event, Image, Painter, Rect, Theme, Waker, Window, Words, test::Key};
 use accesskit::{Action, ActionData, Affine, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// A widget, known by its kind, its name and what it is in.
-pub type Id = NodeId;
+pub(crate) type Id = NodeId;
 
 pub(crate) const ROOT: Id = NodeId(1);
 /// How far arrow keys and one step of the wheel move, in points.
@@ -23,7 +23,7 @@ const EDGE: f32 = 5.0;
 
 /// What a screen asks of its window.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Command {
+pub(crate) enum Command {
     Drag,
     Resize(Edge),
     Minimize,
@@ -35,7 +35,7 @@ pub enum Command {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Edge {
+pub(crate) enum Edge {
     Top,
     Bottom,
     Left,
@@ -57,7 +57,9 @@ pub(crate) enum Pointer {
 /// A place that reacts to the pointer.
 pub(crate) struct Spot {
     pub id: Id,
-    rect: Rect,
+    pub rect: Rect,
+    /// The dialog it is in.
+    pub inside: Option<Id>,
     /// What gets the focus on a click.
     focus: Option<Id>,
     pointer: Pointer,
@@ -74,6 +76,10 @@ pub(crate) struct Region {
     /// What comes into view stays this far from the bottom, and without
     /// `FADE` also from the top.
     pub edge: f32,
+    /// A part of the window, so a widget in it can take what is left.
+    pub fills: bool,
+    /// The widget that does, and its height this time.
+    pub filled: Option<(Id, f32)>,
 }
 
 /// Tells where the focus starts in a dialog.
@@ -90,15 +96,6 @@ pub(crate) struct Stop {
     rect: Rect,
     region: Option<usize>,
     pub kind: Kind,
-}
-
-/// Widgets next to each other.
-pub(crate) struct Row {
-    pub left: f32,
-    pub width: f32,
-    pub height: f32,
-    /// With a number, all are equally wide.
-    pub cells: Option<u16>,
 }
 
 pub(crate) enum Clipboard {
@@ -125,12 +122,19 @@ impl Clipboard {
     }
 }
 
-/// Given to the screen of the app. Holds only what belongs to the picture:
-/// focus, pointer, scrolling and the cursor in text. The rest is the app's.
+/// What the screen of the app gets. Every call adds a widget below the last
+/// one, and says at once what the user did with it.
+///
+/// It keeps only what belongs to the picture: focus, pointer, scrolling and
+/// the cursor in text. The rest is the app's.
 pub struct Ui {
     pub(crate) theme: Theme,
     pub(crate) paint: Painter,
-    name: String,
+    pub(crate) name: String,
+    pub(crate) icon: Option<Image>,
+    pub(crate) words: Words,
+    /// With the title bar and the page. Our own tests can go without.
+    pub(crate) frame: bool,
     size: (f32, f32),
     pub(crate) maximized: bool,
     active: bool,
@@ -151,7 +155,8 @@ pub struct Ui {
     scroll: HashMap<Id, f32>,
     /// Where in the scroll bar the pointer holds it.
     pub(crate) grab: Option<f32>,
-    /// Heights of dialogs, known after they were drawn once.
+    /// Heights of dialogs and of what fills the window, known after they were
+    /// drawn once.
     pub(crate) heights: HashMap<Id, f32>,
     /// The dialog that is open. Only what is inside it can be used.
     pub(crate) modal: Option<Id>,
@@ -169,14 +174,25 @@ pub struct Ui {
     pub(crate) event: Option<Event>,
     pub(crate) area: Rect,
     pub(crate) clip: Rect,
-    pub(crate) row: Option<Row>,
+    pub(crate) flow: Option<Flow>,
+    pub(crate) prev: Gap,
+    pub(crate) page: Option<Page>,
+    /// The name is in the title bar.
+    pub(crate) named: bool,
+    pub(crate) scope: u64,
+    /// Width of what is beside a wide widget in a row, last time and now.
+    pub(crate) after: HashMap<Id, f32>,
+    pub(crate) after_now: HashMap<Id, f32>,
+    /// Said in front of the next widget, and of this one.
+    pub(crate) next: Extra,
+    pub(crate) now: Extra,
+    pub(crate) lines: Option<Lines>,
     pub(crate) disabled: bool,
     /// The dialog that widgets are added to now.
     pub(crate) inside: Option<Id>,
     pub(crate) dialogs: Vec<Id>,
     /// The colour behind the widgets.
     pub(crate) behind: Color,
-    key: Option<String>,
     closing: bool,
     keep_open: bool,
     /// The close button was pressed.
@@ -186,7 +202,7 @@ pub struct Ui {
     pub(crate) regions: Vec<Region>,
     pub(crate) region: Option<usize>,
     pub(crate) nodes: Vec<(Id, Node)>,
-    open: Vec<(Id, Node)>,
+    pub(crate) open: Vec<(Id, Node)>,
     seen: HashMap<u64, u32>,
     files: Vec<PathBuf>,
     pub(crate) tip_text: Option<TipText>,
@@ -204,14 +220,22 @@ pub struct Ui {
 
 pub(crate) type Screen<'a> = &'a mut dyn FnMut(&mut Ui);
 
+pub(crate) fn bounds(r: Rect) -> accesskit::Rect {
+    accesskit::Rect { x0: r.x.into(), y0: r.y.into(), x1: r.right().into(), y1: r.bottom().into() }
+}
+
 impl Ui {
-    pub(crate) fn new(name: &str, theme: Theme, clipboard: Clipboard, waker: Waker) -> Self {
+    pub(crate) fn new(window: Window, clipboard: Clipboard, waker: Waker) -> Self {
+        let Window { name, theme, icon, words, .. } = window;
         Self {
             paint: Painter::new(&theme),
             behind: theme.back,
             waker,
             theme,
-            name: name.to_owned(),
+            name,
+            icon,
+            words,
+            frame: true,
             size: (0.0, 0.0),
             maximized: false,
             active: true,
@@ -238,11 +262,19 @@ impl Ui {
             event: None,
             area: Rect::default(),
             clip: Rect::default(),
-            row: None,
+            flow: None,
+            prev: Gap::Start,
+            page: None,
+            named: false,
+            scope: 0,
+            after: HashMap::new(),
+            after_now: HashMap::new(),
+            next: Extra::default(),
+            now: Extra::default(),
+            lines: None,
             disabled: false,
             inside: None,
             dialogs: Vec::new(),
-            key: None,
             closing: false,
             keep_open: false,
             ask_close: false,
@@ -271,6 +303,7 @@ impl Ui {
 
     // ---- For the app -----------------------------------------------------
 
+    /// The colours and sizes, for what the app draws itself.
     pub fn theme(&self) -> &Theme {
         &self.theme
     }
@@ -282,7 +315,7 @@ impl Ui {
 
     /// Width that is left for the next widget.
     pub fn width(&self) -> f32 {
-        self.area.w
+        self.flow.as_ref().map_or(self.area.w, |f| f.width)
     }
 
     /// Time since the start.
@@ -327,16 +360,20 @@ impl Ui {
         result
     }
 
-    /// Names the next widget, so that it stays the same one when its text
-    /// changes: `ui.key("send").button(text)`.
-    pub fn key(&mut self, key: &str) -> &mut Self {
-        self.key = Some(key.to_owned());
-        self
+    /// Puts text on the clipboard.
+    pub fn copy(&mut self, text: &str) {
+        self.clipboard.set(text);
     }
 
-    /// Files that were just dropped on the window.
-    pub fn dropped_files(&self) -> &[PathBuf] {
-        &self.files
+    /// The text on the clipboard. Empty when there is none.
+    pub fn paste(&mut self) -> String {
+        self.clipboard.get()
+    }
+
+    /// Files that were just dropped on the window. On Wayland this does not
+    /// work yet.
+    pub fn dropped_files(&self) -> Vec<PathBuf> {
+        self.files.clone()
     }
 
     /// Files are held over the window.
@@ -345,41 +382,21 @@ impl Ui {
     }
 
     /// To draw freely, for example over everything at the end of a screen.
+    /// Dialogs, menus and tooltips still come above it.
     pub fn painter(&mut self) -> &mut Painter {
         &mut self.paint
-    }
-
-    /// Takes a place of height `h` and lets the app draw in it. A screen
-    /// reader does not see it.
-    pub fn canvas(&mut self, h: f32, draw: impl FnOnce(&mut Painter, Rect)) {
-        let r = self.take(h);
-        draw(&mut self.paint, r);
-    }
-
-    pub fn space(&mut self, h: f32) {
-        self.take(h);
     }
 
     // ---- For widgets -----------------------------------------------------
 
     pub(crate) fn id(&mut self, kind: &str, name: &str) -> Id {
-        let mut h = DefaultHasher::new();
-        let key = self.key.take();
-        let name = key.as_deref().unwrap_or(name);
-        (self.open.last().map(|(id, _)| id.0), kind, key.is_some(), name).hash(&mut h);
-        let n = self.seen.entry(h.finish()).or_default();
+        let key = self.now.key.take();
+        let name = if key.is_some() { "" } else { name };
+        let id = hash((self.open.last().map(|(id, _)| id.0), self.scope, kind, key, name));
+        let n = self.seen.entry(id).or_default();
         *n += 1;
-        n.hash(&mut h);
         // 0 and 1 are not for widgets.
-        NodeId(h.finish().max(2))
-    }
-
-    /// The next `h` points from the top of what is left.
-    pub(crate) fn take(&mut self, h: f32) -> Rect {
-        let r = Rect { h, ..self.area };
-        self.area.y += h;
-        self.area.h = (self.area.h - h).max(0.0);
-        r
+        NodeId(hash((id, *n)).max(2))
     }
 
     /// False behind a dialog, and for what is disabled.
@@ -401,12 +418,7 @@ impl Ui {
 
     pub(crate) fn node(&self, role: Role, name: &str, r: Rect) -> Node {
         let mut n = Node::new(role);
-        n.set_bounds(accesskit::Rect {
-            x0: r.x.into(),
-            y0: r.y.into(),
-            x1: r.right().into(),
-            y1: r.bottom().into(),
-        });
+        n.set_bounds(bounds(r));
         if !name.is_empty() {
             n.set_label(name);
         }
@@ -445,7 +457,7 @@ impl Ui {
 
     /// Also works behind a dialog, for the buttons of the window.
     pub(crate) fn always_spot(&mut self, id: Id, rect: Rect, focus: Option<Id>, pointer: Pointer) {
-        self.spots.push(Spot { id, rect: rect.intersect(self.clip), focus, pointer });
+        self.spots.push(Spot { id, rect: rect.intersect(self.clip), inside: self.inside, focus, pointer });
     }
 
     /// Puts the widget in the Tab order.
@@ -539,6 +551,13 @@ impl Ui {
             }
             r.y -= self.scroll_of(id) - before;
             region = self.regions[i].parent;
+        }
+    }
+
+    /// Scrolls a widget into view, or a line of a list.
+    pub(crate) fn bring(&mut self, id: Id) {
+        if let Some(&Stop { rect, region, .. }) = self.order.iter().find(|o| o.id == id) {
+            self.reveal(rect, region);
         }
     }
 
@@ -663,10 +682,12 @@ impl Ui {
         // position that was too far down.
         for _ in 0..4 {
             self.wake = None;
-            let before = (self.scroll.clone(), self.heights.clone(), self.hover);
+            let before = (self.scroll.clone(), self.heights.clone(), self.after.clone(), self.hover);
             self.pass(None, screen);
             self.hover = self.spot_at_pointer().map(|s| s.id);
-            if (&self.scroll, &self.heights, self.hover) == (&before.0, &before.1, before.2) {
+            if (&self.scroll, &self.heights, &self.after) == (&before.0, &before.1, &before.2)
+                && self.hover == before.3
+            {
                 break;
             }
         }
@@ -724,12 +745,13 @@ impl Ui {
         self.event = event;
         self.disabled = false;
         self.inside = None;
-        self.key = None;
+        (self.next, self.now, self.lines) = Default::default();
+        (self.prev, self.page, self.named, self.scope) = Default::default();
         self.behind = self.theme.back;
         self.dialogs.clear();
         self.area = self.window();
         self.region = None;
-        self.row = None;
+        self.flow = None;
         self.title = None;
         self.ime = None;
         self.spots.clear();
@@ -749,7 +771,13 @@ impl Ui {
         let mut root = self.node(Role::Window, &self.name, self.window());
         root.set_transform(Affine::scale(self.paint.scale.into()));
         self.open.push((ROOT, root));
+        if self.frame {
+            self.start_frame();
+        }
         screen(self);
+        if self.frame {
+            self.end_frame();
+        }
         self.overlays();
         while !self.open.is_empty() {
             self.close_node();
@@ -759,8 +787,8 @@ impl Ui {
         self.fields.retain(|id, _| seen.iter().any(|(n, _)| n == id));
         let regions = &self.regions;
         self.scroll.retain(|id, _| regions.iter().any(|r| r.id == *id));
-        let dialogs = &self.dialogs;
-        self.heights.retain(|id, _| dialogs.contains(id));
+        self.after = std::mem::take(&mut self.after_now);
+        self.heights.retain(|id, _| seen.iter().any(|(n, _)| n == id));
         for i in 0..self.regions.len() {
             self.scroll_by(i, 0.0);
         }
