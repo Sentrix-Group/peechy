@@ -53,7 +53,8 @@ Click 700 225
 Click 300 498
 [System.Windows.Forms.SendKeys]::SendWait('^a')
 [System.Windows.Forms.SendKeys]::SendWait('halo dunia')
-[System.Windows.Forms.SendKeys]::SendWait('^a^c')
+[System.Windows.Forms.SendKeys]::SendWait('^a')
+[System.Windows.Forms.SendKeys]::SendWait('^c')
 Start-Sleep 1
 Shot '2-typed'
 Check ((Get-Clipboard) -eq 'halo dunia') 'typing and copying'
