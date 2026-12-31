@@ -1,6 +1,6 @@
 # peechy
 
-Simple desktop UI in pure Rust. Opens a native window, no web view.
+Simple native Rust UI for desktop apps. No web view.
 
 Say "pea-chee". [Bahasa Indonesia](README.id.md)
 

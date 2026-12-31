@@ -1,6 +1,6 @@
 # peechy
 
-UI desktop sederhana, murni Rust. Jendelanya native, tanpa web view.
+UI native Rust yang sederhana untuk aplikasi desktop. Tanpa web view.
 
 Dibaca "pi-ci". [English](README.md)
 
