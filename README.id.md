@@ -1,12 +1,14 @@
 # peechy
 
-Pustaka UI desktop kecil untuk Rust. Dibaca "pi-ci". [English](README.md)
+UI desktop sederhana, murni Rust. Jendelanya native, tanpa web view.
+
+Dibaca "pi-ci". [English](README.md)
 
 ![Contoh dengan tema piksel](docs/demo.png)
 
 Ini versi awal. Belum ada di crates.io, dan API-nya masih berubah.
 
-- Digambar dengan CPU, tanpa web view dan GPU.
+- Tombol dan lainnya digambar sendiri dengan CPU, jadi tidak butuh GPU.
 - Ada tombol, sakelar, daftar, dialog, kolom teks, bilah progres, dan baris judul
   sendiri.
 - Bisa dipakai dengan keyboard, dan isi jendelanya bisa dibaca pembaca layar.

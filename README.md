@@ -1,12 +1,14 @@
 # peechy
 
-A small desktop UI library in Rust. Say "pea-chee". [Bahasa Indonesia](README.id.md)
+Simple desktop UI in pure Rust. Opens a native window, no web view.
+
+Say "pea-chee". [Bahasa Indonesia](README.id.md)
 
 ![The demo in the pixel theme](docs/demo.png)
 
 It is an early version. It is not on crates.io yet, and the API still changes.
 
-- Draws on the CPU. No web view, no GPU.
+- Draws its own widgets on the CPU, so it needs no GPU.
 - Buttons, switches, lists, dialogs, a text field, a progress bar and its own
   title bar.
 - Works with the keyboard and gives screen readers a description of the window.
