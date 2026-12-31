@@ -1,6 +1,6 @@
-use crate::ui::{Command, FADE, Pointer, Region};
-use crate::{Align, Event, Id, Image, Key, Painter, Rect, Style, Ui};
-use accesskit::{Action, Live, Role, Toggled};
+use crate::ui::{Command, FADE, Kind, Pointer, Region, Row, STEP};
+use crate::{Align, Color, Event, Id, Image, Key, Painter, Rect, Style, Ui};
+use accesskit::{Action, Live, NodeId, Role, Toggled};
 
 /// Below this width the title bar uses less space.
 const NARROW: f32 = 640.0;
@@ -21,6 +21,8 @@ pub struct Item<'a> {
 }
 
 type Outside = (Rect, Rect, Option<usize>);
+
+const USE: &[Action] = &[Action::Click, Action::Focus];
 
 impl Ui {
     /// Put this at the top. Changes `chosen` when a menu is picked.
@@ -64,7 +66,7 @@ impl Ui {
         let all = Rect::new(x, r.y, total.min(right - x).max(0.0), r.h - 1.0);
 
         let menu = self.id("menu", bar.name);
-        if self.focus == Some(menu)
+        if self.takes_keys(menu)
             && let Some(Event::Key { key, .. }) = self.event
         {
             let last = bar.menu.len().saturating_sub(1);
@@ -80,9 +82,8 @@ impl Ui {
                 self.event = None;
             }
         }
-        self.focusable(menu, all);
-        let mut node = self.node(Role::TabList, bar.name, all);
-        node.add_action(Action::Focus);
+        self.focusable(menu, all, Kind::Other);
+        let node = self.widget(Role::TabList, bar.name, all, &[Action::Focus]);
         let clip = self.clip;
         self.set_clip(clip.intersect(all));
         self.open_node(menu, node);
@@ -101,9 +102,8 @@ impl Ui {
                 self.edit_node(|n| n.set_active_descendant(id));
                 self.ring(menu, tab.inset(5.0));
             }
-            let mut node = self.node(Role::Tab, name, tab);
+            let mut node = self.widget(Role::Tab, name, tab, &[Action::Click]);
             node.set_selected(on);
-            node.add_action(Action::Click);
             self.add_node(id, node);
             x += w + gap;
         }
@@ -114,9 +114,12 @@ impl Ui {
     fn window_button(&mut self, name: &str, command: Command, b: Rect) {
         let t = self.theme.clone();
         let id = self.id("window button", name);
-        self.spot(id, b, None, Pointer::Arrow);
-        if self.activated(id) {
-            self.commands.push(command);
+        self.always_spot(id, b, None, Pointer::Arrow);
+        if self.always_activated(id) {
+            match command {
+                Command::Close => self.ask_close = true,
+                _ => self.commands.push(command),
+            }
         }
         let hover = self.hover == Some(id);
         let (back, color) = match command {
@@ -167,7 +170,8 @@ impl Ui {
     /// Everything until `end_region` is cut off at `view`.
     fn begin_region(&mut self, id: Id, view: Rect) -> Outside {
         let outside = (self.area, self.clip, self.region);
-        self.regions.push(Region { id, view, content: 0.0, parent: self.region });
+        let live = self.live();
+        self.regions.push(Region { id, view, content: 0.0, parent: self.region, live });
         self.region = Some(self.regions.len() - 1);
         self.set_clip(self.clip.intersect(view));
         outside
@@ -182,11 +186,9 @@ impl Ui {
         if max > 0.5 {
             if y < max - 0.5 {
                 let h = FADE.min(v.h / 3.0);
-                self.paint.fade(Rect::new(v.x, v.bottom() - h, v.w, h), self.theme.back);
+                self.paint.fade(Rect::new(v.x, v.bottom() - h, v.w, h), self.behind);
             }
-            let h = (v.h * v.h / content).max(24.0).min(v.h);
-            let bar = Rect::new(v.right() - 9.0, v.y + (v.h - h) * (y / max), 4.0, h);
-            self.paint.round(bar, self.theme.radius.min(2.0), None, self.theme.selection);
+            self.scroll_bar(id, v, y, max);
         }
         self.edit_node(|n| {
             n.set_scroll_y(y.into());
@@ -199,6 +201,101 @@ impl Ui {
         self.area = outside.0;
         self.region = outside.2;
         self.set_clip(outside.1);
+    }
+
+    /// Can be dragged. A click above or below it moves by a page.
+    fn scroll_bar(&mut self, region: Id, v: Rect, y: f32, max: f32) {
+        let h = (v.h * v.h / (max + v.h)).max(24.0).min(v.h);
+        let free = v.h - h;
+        let bar = Rect::new(v.right() - 9.0, v.y + free * (y / max), 4.0, h);
+        let id = NodeId(region.0 ^ (1 << 62));
+        self.spot(id, Rect::new(v.right() - 14.0, v.y, 14.0, v.h), None, Pointer::Arrow);
+        let held = self.live() && self.pressed == Some(id);
+        if held && let Some(p) = self.pointer {
+            match self.event {
+                Some(Event::Press { .. }) => {
+                    self.grab = (p.1 >= bar.y && p.1 < bar.bottom()).then_some(p.1 - bar.y);
+                    if self.grab.is_none() {
+                        let page = (v.h - STEP).max(STEP);
+                        self.scroll_to(region, if p.1 < bar.y { y - page } else { y + page });
+                    }
+                }
+                Some(Event::Move(..)) if free > 0.0 => {
+                    if let Some(grab) = self.grab {
+                        self.scroll_to(region, (p.1 - grab - v.y) / free * max);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let on = held || self.hover == Some(id);
+        let color = if on { self.theme.accent } else { self.theme.selection };
+        self.paint.round(bar, self.theme.radius.min(2.0), None, color);
+    }
+
+    /// Shows a dialog over the window while it is called, so call it last in
+    /// a screen. Until then nothing else can be used. `text` may be empty.
+    /// True when Escape was pressed. The app decides what that means.
+    pub fn dialog(&mut self, title: &str, text: &str, body: impl FnOnce(&mut Ui)) -> bool {
+        let t = self.theme.clone();
+        let window = self.window();
+        let top = self.title.map_or(0.0, |r| r.bottom()).min(window.h);
+        let room = Rect::new(0.0, top, window.w, window.h - top);
+        let id = self.id("dialog", title);
+        self.dialogs.push(id);
+
+        // As high as its content was the last time, if there is room.
+        let w = 430f32.min(room.w - 32.0).max(room.w.min(200.0));
+        let most = if room.h > 160.0 { room.h - 24.0 } else { room.h };
+        let content = self.heights.get(&id).copied().unwrap_or(0.0);
+        let h = content.min(most);
+        let r = Rect::new(((room.w - w) / 2.0).round(), top + ((room.h - h) / 2.0).round(), w, h);
+
+        let outside = (self.inside.replace(id), self.behind, self.disabled, self.row.take());
+        let (clip, region) = (self.clip, self.region.take());
+        self.disabled = false;
+        self.set_clip(window);
+        self.paint.shade(room, 0, t.shade);
+        self.paint.round(r, t.radius, None, t.panel);
+        self.behind = t.panel;
+
+        let mut node = self.node(Role::Dialog, title, r);
+        node.set_modal();
+        if !text.is_empty() {
+            node.set_description(text);
+        }
+        let stops = self.order.len();
+        let area = self.begin_region(id, r);
+        self.open_node(id, node);
+        let pad = t.padding.min(w / 8.0);
+        let start = r.y - self.scroll_of(id);
+        self.area = Rect::new(r.x + pad, start + pad, (r.w - 2.0 * pad).max(0.0), f32::MAX);
+        let style = Style::new(20.0, t.text).weight(800.0);
+        self.lines(title, style, Role::Heading);
+        self.space(12.0);
+        if !text.is_empty() {
+            self.lines(text, Style::new(t.text_size, t.soft), Role::Label);
+            self.space(24.0);
+        }
+        body(self);
+        let content = self.area.y - start + pad;
+        self.heights.insert(id, content);
+        // With only buttons it is a question.
+        if self.order[stops..].iter().all(|o| o.kind != Kind::Other) {
+            self.edit_node(|n| n.set_role(Role::AlertDialog));
+        }
+        self.end_region(area, content);
+        self.close_node();
+        self.paint.round(r, t.radius, Some(1.0), t.border);
+
+        let escape = self.live() && matches!(self.event, Some(Event::Key { key: Key::Escape, .. }));
+        if escape {
+            self.event = None;
+        }
+        (self.inside, self.behind, self.disabled, self.row) = outside;
+        self.region = region;
+        self.set_clip(clip);
+        escape
     }
 
     pub fn heading(&mut self, text: &str) {
@@ -214,85 +311,117 @@ impl Ui {
     /// Text over as many lines as it needs. A screen reader also speaks it
     /// when it changes.
     pub fn text(&mut self, text: &str) {
-        let style = Style::new(self.theme.text_size, self.theme.soft);
+        self.lines(text, Style::new(self.theme.text_size, self.theme.soft), Role::Label);
+    }
+
+    fn lines(&mut self, text: &str, style: Style, role: Role) {
         let a = self.area;
         let h = self.paint.paragraph(text, a.x, a.y, a.w, style);
         let r = self.take(h);
         // Not known by its text, or a change would be a new widget.
         let id = self.id("text", "");
-        let mut node = self.node(Role::Label, "", r);
-        node.set_value(text);
-        node.set_live(Live::Polite);
+        let mut node = self.widget(role, "", r, &[]);
+        if role == Role::Label {
+            node.set_value(text);
+            // A dialog is spoken as a whole when it opens.
+            if self.inside.is_none() {
+                node.set_live(Live::Polite);
+            }
+        } else {
+            node.set_label(text);
+        }
         self.add_node(id, node);
     }
 
     /// The main button of a screen. True when it was just pressed.
     pub fn primary(&mut self, text: &str) -> bool {
-        self.any_button(text, true)
+        self.any_button(text, true, self.theme.border)
     }
 
     /// A plain button. True when it was just pressed.
     pub fn button(&mut self, text: &str) -> bool {
-        self.any_button(text, false)
+        self.any_button(text, false, self.theme.border)
     }
 
-    fn any_button(&mut self, text: &str, main: bool) -> bool {
+    /// A plain button for something that stops or removes. True when it was
+    /// just pressed.
+    pub fn danger(&mut self, text: &str) -> bool {
+        self.any_button(text, false, self.theme.danger)
+    }
+
+    fn any_button(&mut self, text: &str, main: bool, line: Color) -> bool {
         let t = self.theme.clone();
         let style = Style::new(t.text_size, t.text).weight(700.0).align(Align::Center);
         let w = self.paint.text_width(text, style).ceil() + 42.0;
         let r = self.take_inline(w, t.button_height);
         let id = self.id("button", text);
-        self.focusable(id, r);
+        self.focusable(id, r, if main { Kind::Main } else { Kind::Button });
         self.spot(id, r, Some(id), Pointer::Hand);
         let pressed = self.activated(id);
         let hover = self.hover == Some(id);
         let color = if main {
             let s = t.button_shadow;
-            if s > 0.0 {
+            if s > 0.0 && !self.disabled {
                 self.paint.round(Rect::new(r.x + s, r.y + s, r.w, r.h), t.radius, None, t.shadow);
             }
             self.paint.round(r, t.radius, None, if hover { t.accent_hover } else { t.accent });
             t.on_accent
         } else {
-            self.paint.round(r, t.radius, Some(1.0), if hover { t.accent_hover } else { t.border });
-            if hover { t.accent_hover } else { t.text }
+            self.paint.round(r, t.radius, Some(1.0), if hover { t.accent_hover } else { line });
+            match hover {
+                true => t.accent_hover,
+                false if line == t.border => t.text,
+                false => line,
+            }
         };
         self.paint.text(text, r.inset(4.0), Style { color, ..style });
         self.ring(id, r);
-        let mut node = self.node(Role::Button, text, r);
-        node.add_action(Action::Click);
-        node.add_action(Action::Focus);
+        let node = self.widget(Role::Button, text, r, USE);
         self.add_node(id, node);
         pressed
     }
 
     /// Buttons in here stand next to each other, over more lines if needed.
     pub fn row(&mut self, body: impl FnOnce(&mut Ui)) {
+        self.any_row(None, body);
+    }
+
+    /// Like `row`, with `n` buttons in a line that are equally wide. When
+    /// their text does not fit, they stand below each other.
+    pub fn row_of(&mut self, n: u16, body: impl FnOnce(&mut Ui)) {
+        self.any_row(Some(n.max(1)), body);
+    }
+
+    fn any_row(&mut self, cells: Option<u16>, body: impl FnOnce(&mut Ui)) {
         let outside = self.area;
-        self.row = Some((outside.x, 0.0));
+        self.row = Some(Row { left: outside.x, width: outside.w, height: 0.0, cells });
         body(self);
-        let (_, h) = self.row.take().unwrap_or_default();
+        let h = self.row.take().map_or(0.0, |r| r.height);
         let used = self.area.y + h - outside.y;
         self.area = outside;
         self.take(used);
     }
 
-    fn take_inline(&mut self, w: f32, h: f32) -> Rect {
+    fn take_inline(&mut self, mut w: f32, h: f32) -> Rect {
         let gap = 12.0;
-        let Some((left, line)) = self.row else {
+        let Some(row) = &mut self.row else {
             let r = self.take(h);
             return Rect { w: w.min(r.w), ..r };
         };
-        if self.area.x > left && w > self.area.w {
-            let right = self.area.right();
+        if let Some(n) = row.cells.map(f32::from) {
+            let cell = (row.width - gap * (n - 1.0)) / n;
+            w = if w <= cell { cell } else { row.width };
+        }
+        let (left, width, line) = (row.left, row.width, row.height);
+        row.height = line.max(h);
+        // Half a point, because widths are rounded.
+        if self.area.x > left && w > self.area.w + 0.5 {
             self.take(line + gap);
-            self.area.x = left;
-            self.area.w = right - left;
+            (self.area.x, self.area.w) = (left, width);
         }
         let r = Rect::new(self.area.x, self.area.y, w.min(self.area.w), h);
         self.area.x += r.w + gap;
         self.area.w -= r.w + gap;
-        self.row = Some((left, line.max(h)));
         r
     }
 
@@ -301,7 +430,7 @@ impl Ui {
     fn setting(&mut self, id: Id, name: &str, note: &str, right: f32) -> Rect {
         let t = self.theme.clone();
         let r = self.take(t.row_height);
-        self.focusable(id, r);
+        self.focusable(id, r, Kind::Other);
         self.spot(id, r, Some(id), Pointer::Hand);
         let color = if self.hover == Some(id) { t.accent } else { t.text };
         let w = r.w - right - 14.0;
@@ -334,13 +463,11 @@ impl Ui {
         let x = if *on { s.right() - 19.0 } else { s.x + 5.0 };
         self.paint.round(Rect::new(x, s.y + 5.0, 14.0, 14.0), round.min(7.0), None, color);
 
-        let mut node = self.node(Role::Switch, name, r);
+        let mut node = self.widget(Role::Switch, name, r, USE);
         node.set_toggled(if *on { Toggled::True } else { Toggled::False });
         if !note.is_empty() {
             node.set_description(note);
         }
-        node.add_action(Action::Click);
-        node.add_action(Action::Focus);
         self.add_node(id, node);
         changed
     }
@@ -359,10 +486,8 @@ impl Ui {
         let (x, y) = (r.right() - 7.0, r.y + (r.h - 1.0) / 2.0);
         self.paint.line(&[(x, y - 4.0), (x + 4.0, y), (x, y + 4.0)], 1.8, color);
 
-        let mut node = self.node(Role::Button, name, r);
+        let mut node = self.widget(Role::Button, name, r, USE);
         node.set_description(value);
-        node.add_action(Action::Click);
-        node.add_action(Action::Focus);
         self.add_node(id, node);
         pressed
     }
@@ -376,10 +501,10 @@ impl Ui {
         let line = t.list_row_height;
         let content = line * items.len() as f32;
         let before = *chosen;
-        self.focusable(id, view);
+        self.focusable(id, view, Kind::Other);
         self.spot(id, view, Some(id), Pointer::Arrow);
 
-        if self.focus == Some(id)
+        if self.takes_keys(id)
             && let Some(Event::Key { key, .. }) = self.event
             && let Some(new) = moved(key, *chosen, items.len(), ((h / line) as usize).max(1))
         {
@@ -391,7 +516,11 @@ impl Ui {
         }
 
         let mut node = self.node(Role::ListBox, name, view);
-        node.add_action(Action::Focus);
+        if self.disabled {
+            node.set_disabled();
+        } else {
+            node.add_action(Action::Focus);
+        }
         let outside = self.begin_region(id, view);
         self.open_node(id, node);
         // Only what is in view, so a long list costs the same as a short one.
@@ -424,14 +553,13 @@ impl Ui {
             let place = Rect { w: inner.w - w - 14.0, ..inner };
             self.paint.text(item.text, place, Style::new(t.text_size, t.text));
 
-            let mut node = self.node(Role::ListBoxOption, item.text, r);
+            let mut node = self.widget(Role::ListBoxOption, item.text, r, &[Action::Click]);
             if !item.detail.is_empty() {
                 node.set_description(item.detail);
             }
             node.set_selected(on);
             node.set_position_in_set(i + 1);
             node.set_size_of_set(items.len());
-            node.add_action(Action::Click);
             self.add_node(row, node);
             if on {
                 self.edit_node(|n| n.set_active_descendant(row));
@@ -439,6 +567,7 @@ impl Ui {
         }
         self.end_region(outside, content);
         self.close_node();
+        self.paint.corners(view, t.radius, self.behind);
         self.paint.round(view, t.radius, Some(1.0), t.line);
         self.ring(id, view);
         *chosen != before

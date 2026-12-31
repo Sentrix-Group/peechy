@@ -85,6 +85,18 @@ $used = ($demo.TotalProcessorTime - $cpu).TotalMilliseconds
 Write-Host "at rest: $used ms of CPU in 5 s, $([int]($demo.WorkingSet64 / 1MB)) MB"
 Check ($used -lt 250) 'it rests'
 
+# Closing while the pretended transfer runs has to ask first.
+Click 300 498
+foreach ($k in '{TAB}', '{TAB}', '{ENTER}') { [System.Windows.Forms.SendKeys]::SendWait($k) }
+Start-Sleep 1
+[System.Windows.Forms.SendKeys]::SendWait('%{F4}')
+Start-Sleep 1
+Shot '4-question'
+Check (-not $demo.HasExited) 'Alt+F4 asks while sending'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Click ($c.W - 23) 24
-Check ($demo.WaitForExit(5000)) 'the close button closes it'
+Start-Sleep -Milliseconds 300
+Check (-not $demo.HasExited) 'the close button asks too'
+foreach ($k in '+{TAB}', '{ENTER}') { [System.Windows.Forms.SendKeys]::SendWait($k) }
+Check ($demo.WaitForExit(3000)) 'and then it closes'
 Check ($demo.ExitCode -eq 0) 'it ends without an error'

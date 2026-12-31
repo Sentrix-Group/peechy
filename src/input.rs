@@ -28,6 +28,8 @@ pub enum Event {
     File(PathBuf),
     /// The window became active, or no longer.
     Active(bool),
+    /// Somebody wants to close the window.
+    Close,
     /// A request from a screen reader.
     Access(accesskit::ActionRequest),
 }

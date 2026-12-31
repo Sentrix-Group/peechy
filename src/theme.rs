@@ -32,6 +32,10 @@ pub struct Theme {
     pub empty: Color,
     pub selection: Color,
     pub focus: Color,
+    /// A button that stops or removes something.
+    pub danger: Color,
+    /// How dark the window is behind a dialog, from 0 to 1.
+    pub shade: f32,
 
     /// Round corners. 0 for the pixel theme.
     pub radius: f32,
@@ -74,6 +78,8 @@ impl Theme {
             empty: 0x3f3f44,
             selection: 0x6b5a3e,
             focus: 0xffffff,
+            danger: 0xf0883e,
+            shade: 0.72,
             radius: 0.0,
             button_shadow: 4.0,
             title_height: 48.0,
@@ -108,6 +114,8 @@ impl Theme {
             empty: 0xd3d3da,
             selection: 0xb7d0f5,
             focus: 0x1b1b1f,
+            danger: 0xb3401b,
+            shade: 0.4,
             radius: 6.0,
             button_shadow: 0.0,
             title_height: 44.0,

@@ -3,9 +3,9 @@
 #[path = "../examples/demo/screen.rs"]
 mod screen;
 
-use peechy::{Event, Headless, Key, Mods, Theme};
-use screen::App;
-use std::time::Duration;
+use peechy::{Command, Event, Headless, Key, Mods, Theme};
+use screen::{App, Sending};
+use std::time::{Duration, Instant};
 
 fn progress(ui: &Headless) -> f64 {
     ui.tree().nodes.iter().find_map(|n| n.1.numeric_value()).unwrap()
@@ -22,25 +22,76 @@ fn press(ui: &mut Headless, app: &mut App, name: &str) {
     panic!("no {name}");
 }
 
+fn disabled(ui: &Headless, name: &str) -> bool {
+    ui.tree().nodes.iter().find(|n| n.1.label() == Some(name)).unwrap().1.is_disabled()
+}
+
+/// Draws when the thread asks for it, until `done`.
+fn follow(ui: &mut Headless, app: &mut App, done: impl Fn(&App) -> bool) {
+    let start = Instant::now();
+    while !done(app) {
+        assert!(start.elapsed() < Duration::from_secs(20), "the thread is too slow");
+        if ui.wakes() > 0 {
+            ui.draw(|ui| app.screen(ui));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
-fn sending_runs_and_stops() {
+fn a_thread_sends_and_wakes_the_window() {
+    let mut app = App::new();
+    app.trip = Duration::from_millis(400);
+    let mut ui = Headless::new(760.0, 560.0, 1.0, Theme::pixel());
+    ui.draw(|ui| app.screen(ui));
+    assert!(disabled(&ui, "Batalkan"));
+    press(&mut ui, &mut app, "Kirim file");
+    assert!(!disabled(&ui, "Batalkan"));
+    follow(&mut ui, &mut app, |a| a.sent > 0.2);
+    assert!(progress(&ui) >= 20.0);
+    // The window itself has no clock running.
+    assert_eq!(ui.next_draw(), None);
+    follow(&mut ui, &mut app, |a| a.sending.is_none());
+    assert_eq!((progress(&ui), app.status), (100.0, "Terkirim ke Xiaomi 14T Pro."));
+    // Another text, and still the same button with the focus.
+    let tree = ui.tree();
+    let focus = tree.nodes.iter().find(|n| n.0 == tree.focus).unwrap();
+    assert_eq!(focus.1.label(), Some("Kirim lagi"));
+
+    app.trip = Duration::from_secs(60);
+    press(&mut ui, &mut app, "Kirim lagi");
+    press(&mut ui, &mut app, "Batalkan");
+    assert_eq!((progress(&ui), app.status), (0.0, "Dibatalkan."));
+    assert!(disabled(&ui, "Batalkan"));
+}
+
+#[test]
+fn closing_asks_only_while_sending() {
     let mut app = App::new();
     let mut ui = Headless::new(760.0, 560.0, 1.0, Theme::pixel());
     ui.draw(|ui| app.screen(ui));
-    assert_eq!((progress(&ui), ui.next_draw()), (0.0, None));
-    press(&mut ui, &mut app, "Kirim file");
-    assert!(ui.next_draw().is_some());
-    ui.wait(Duration::from_secs(4));
-    ui.draw(|ui| app.screen(ui));
-    assert_eq!(progress(&ui), 50.0);
-    ui.wait(Duration::from_secs(5));
-    ui.draw(|ui| app.screen(ui));
-    assert_eq!((progress(&ui), ui.next_draw()), (100.0, None));
-    assert_eq!(app.status, "Terkirim ke Xiaomi 14T Pro.");
+    ui.event(Event::Close, |ui| app.screen(ui));
+    assert_eq!(ui.commands(), [Command::Close]);
 
-    press(&mut ui, &mut app, "Kirim file");
-    press(&mut ui, &mut app, "Batalkan");
-    assert_eq!((progress(&ui), ui.next_draw()), (0.0, None));
+    app.sending = Some(Sending::halfway(400));
+    ui.event(Event::Close, |ui| app.screen(ui));
+    ui.draw(|ui| app.screen(ui));
+    assert_eq!(ui.commands(), [Command::Show]);
+    assert!(app.leaving);
+    // Enter stays, because the main button has the focus.
+    ui.key(Key::Enter, Mods::default(), |ui| app.screen(ui));
+    assert!(!app.leaving && app.sending.is_some() && ui.commands().is_empty());
+
+    ui.event(Event::Close, |ui| app.screen(ui));
+    ui.draw(|ui| app.screen(ui));
+    ui.commands();
+    press(&mut ui, &mut app, "Keluar");
+    assert_eq!(ui.commands(), [Command::Close]);
+
+    // The question goes away when the transfer is ready.
+    app.sending = Some(Sending::halfway(1000));
+    ui.draw(|ui| app.screen(ui));
+    assert!(!app.leaving);
 }
 
 #[test]

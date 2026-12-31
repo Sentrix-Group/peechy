@@ -24,6 +24,7 @@ mod paint;
 mod text;
 mod theme;
 mod ui;
+mod waker;
 mod widgets;
 mod window;
 
@@ -35,5 +36,6 @@ pub use paint::{Image, Painter};
 pub use text::{Align, Style};
 pub use theme::{Color, Theme};
 pub use ui::{Command, Edge, Id, Ui};
+pub use waker::Waker;
 pub use widgets::{Item, TitleBar};
 pub use window::{Error, Window, run};

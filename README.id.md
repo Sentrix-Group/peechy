@@ -7,7 +7,8 @@ Pustaka UI desktop kecil untuk Rust. Dibaca "pi-ci". [English](README.md)
 Ini versi awal. Belum ada di crates.io, dan API-nya masih berubah.
 
 - Digambar dengan CPU, tanpa web view dan GPU.
-- Ada tombol, sakelar, daftar, kolom teks, bilah progres, dan baris judul sendiri.
+- Ada tombol, sakelar, daftar, dialog, kolom teks, bilah progres, dan baris judul
+  sendiri.
 - Bisa dipakai dengan keyboard, dan isi jendelanya bisa dibaca pembaca layar.
 - Warna, ukuran, dan huruf diatur lewat tema. [Contoh yang sama dengan tema lain](docs/plain.png).
 - Tampilan bisa dites tanpa membuka jendela.

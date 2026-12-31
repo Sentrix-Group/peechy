@@ -1,17 +1,22 @@
 use crate::ui::Clipboard;
-use crate::{Command, Event, Key, Mods, Theme, Ui};
-use std::{path::Path, time::Duration};
+use crate::{Command, Event, Key, Mods, Theme, Ui, Waker};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{path::Path, sync::Arc, time::Duration};
 
 /// A screen without a window, for tests and pictures.
 pub struct Headless {
     ui: Ui,
+    wakes: Arc<AtomicUsize>,
 }
 
 impl Headless {
     /// `w` and `h` are in points.
     pub fn new(w: f32, h: f32, scale: f32, theme: Theme) -> Self {
-        let ui = Ui::new("peechy", theme, Clipboard::Memory(String::new()));
-        let mut new = Self { ui };
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let waker = Waker::new(move || _ = count.fetch_add(1, Ordering::Relaxed));
+        let ui = Ui::new("peechy", theme, Clipboard::Memory(String::new()), waker);
+        let mut new = Self { ui, wakes };
         new.resize(w, h, scale);
         new
     }
@@ -26,6 +31,7 @@ impl Headless {
     }
 
     pub fn draw(&mut self, mut screen: impl FnMut(&mut Ui)) {
+        self.ui.waker().done();
         self.ui.draw(&mut screen);
     }
 
@@ -49,6 +55,11 @@ impl Headless {
     /// How long until the screen wants to be drawn again by itself.
     pub fn next_draw(&self) -> Option<Duration> {
         self.ui.wake.map(|w| w.saturating_sub(self.ui.time))
+    }
+
+    /// How often a [`Waker`] reached the window since the last time.
+    pub fn wakes(&mut self) -> usize {
+        self.wakes.swap(0, Ordering::Relaxed)
     }
 
     /// What the screen asked of its window since the last time.

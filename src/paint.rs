@@ -165,6 +165,32 @@ impl Painter {
         });
     }
 
+    /// Mixes everything in `r` with a colour, from 0 to 1.
+    pub fn shade(&mut self, r: Rect, color: Color, strength: f32) {
+        let strength = (strength.clamp(0.0, 1.0) * 255.0) as u32;
+        self.each(self.edges(r), |p, _, _| *p = mix(*p, color, strength));
+    }
+
+    /// Covers what is outside the round corners of `r`.
+    pub(crate) fn corners(&mut self, r: Rect, radius: f32, color: Color) {
+        let c = radius * self.scale;
+        if c <= 0.0 {
+            return;
+        }
+        let [l, t, right, b] = self.edges(r).map(|v| v as f32);
+        let k = c * 0.4477;
+        for (x, y, dx, dy) in
+            [(l, t, 1.0, 1.0), (right, t, -1.0, 1.0), (right, b, -1.0, -1.0), (l, b, 1.0, -1.0)]
+        {
+            let mut p = PathBuilder::new();
+            p.move_to(x, y);
+            p.line_to(x + c * dx, y);
+            p.cubic_to(x + k * dx, y, x, y + k * dy, x, y + c * dy);
+            p.close();
+            self.path(p, None, color);
+        }
+    }
+
     /// Lets the content of `r` fade into `color` at the bottom.
     pub(crate) fn fade(&mut self, r: Rect, color: Color) {
         let e = self.edges(r);

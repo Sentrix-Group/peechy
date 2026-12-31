@@ -2,9 +2,9 @@
 //! screen readers. The widgets are in `widgets.rs` and `field.rs`.
 
 use crate::field::Field;
-use crate::{Event, Key, Painter, Rect, Theme};
+use crate::{Color, Event, Key, Painter, Rect, Theme, Waker};
 use accesskit::{Action, ActionData, Affine, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -28,6 +28,8 @@ pub enum Command {
     Minimize,
     Maximize,
     Menu,
+    /// To the front, because the screen has a question.
+    Show,
     Close,
 }
 
@@ -66,6 +68,33 @@ pub(crate) struct Region {
     pub view: Rect,
     pub content: f32,
     pub parent: Option<usize>,
+    /// Not behind a dialog and not disabled.
+    pub live: bool,
+}
+
+/// Tells where the focus starts in a dialog.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Kind {
+    Button,
+    Main,
+    Other,
+}
+
+/// A stop for Tab.
+pub(crate) struct Stop {
+    id: Id,
+    rect: Rect,
+    region: Option<usize>,
+    pub kind: Kind,
+}
+
+/// Widgets next to each other.
+pub(crate) struct Row {
+    pub left: f32,
+    pub width: f32,
+    pub height: f32,
+    /// With a number, all are equally wide.
+    pub cells: Option<u16>,
 }
 
 pub(crate) enum Clipboard {
@@ -114,16 +143,36 @@ pub struct Ui {
     pub(crate) pressed: Option<Id>,
     files_over: bool,
     scroll: HashMap<Id, f32>,
+    /// Where in the scroll bar the pointer holds it.
+    pub(crate) grab: Option<f32>,
+    /// Heights of dialogs, known after they were drawn once.
+    pub(crate) heights: HashMap<Id, f32>,
+    /// The dialog that is open. Only what is inside it can be used.
+    modal: Option<Id>,
+    /// Open dialogs, and the focus from before each of them.
+    before: Vec<(Id, Option<Id>, usize)>,
+    /// A dialog just opened, so the focus has to go into it.
+    fresh: bool,
     pub(crate) fields: HashMap<Id, Field>,
 
     // Made again for every picture and every event.
     pub(crate) event: Option<Event>,
     pub(crate) area: Rect,
     pub(crate) clip: Rect,
-    /// Inside a row: where the row began, and its height so far.
-    pub(crate) row: Option<(f32, f32)>,
+    pub(crate) row: Option<Row>,
+    pub(crate) disabled: bool,
+    /// The dialog that widgets are added to now.
+    pub(crate) inside: Option<Id>,
+    pub(crate) dialogs: Vec<Id>,
+    /// The colour behind the widgets.
+    pub(crate) behind: Color,
+    key: Option<String>,
+    closing: bool,
+    keep_open: bool,
+    /// The close button was pressed.
+    pub(crate) ask_close: bool,
     spots: Vec<Spot>,
-    order: Vec<(Id, Rect, Option<usize>)>,
+    pub(crate) order: Vec<Stop>,
     pub(crate) regions: Vec<Region>,
     pub(crate) region: Option<usize>,
     nodes: Vec<(Id, Node)>,
@@ -133,6 +182,7 @@ pub struct Ui {
     pub(crate) title: Option<Rect>,
 
     // For the window.
+    waker: Waker,
     pub(crate) commands: Vec<Command>,
     /// When to draw again, on the clock of `time`.
     pub(crate) wake: Option<Duration>,
@@ -142,9 +192,11 @@ pub struct Ui {
 pub(crate) type Screen<'a> = &'a mut dyn FnMut(&mut Ui);
 
 impl Ui {
-    pub(crate) fn new(name: &str, theme: Theme, clipboard: Clipboard) -> Self {
+    pub(crate) fn new(name: &str, theme: Theme, clipboard: Clipboard, waker: Waker) -> Self {
         Self {
             paint: Painter::new(&theme),
+            behind: theme.back,
+            waker,
             theme,
             name: name.to_owned(),
             size: (0.0, 0.0),
@@ -161,11 +213,23 @@ impl Ui {
             pressed: None,
             files_over: false,
             scroll: HashMap::new(),
+            grab: None,
+            heights: HashMap::new(),
+            modal: None,
+            before: Vec::new(),
+            fresh: false,
             fields: HashMap::new(),
             event: None,
             area: Rect::default(),
             clip: Rect::default(),
             row: None,
+            disabled: false,
+            inside: None,
+            dialogs: Vec::new(),
+            key: None,
+            closing: false,
+            keep_open: false,
+            ask_close: false,
             spots: Vec::new(),
             order: Vec::new(),
             regions: Vec::new(),
@@ -214,9 +278,42 @@ impl Ui {
         self.wake = Some(self.wake.map_or(at, |w| w.min(at)));
     }
 
-    /// Closes the window.
+    /// A handle to ask for a new picture from another thread.
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    /// Closes the window, without asking.
     pub fn close(&mut self) {
         self.commands.push(Command::Close);
+    }
+
+    /// The user wants to close the window, with its button, with keys or
+    /// through the system. It closes after this, unless the screen calls
+    /// [`Ui::keep_open`].
+    pub fn closing(&self) -> bool {
+        self.closing
+    }
+
+    /// Says no to [`Ui::closing`], for example to ask a question first.
+    pub fn keep_open(&mut self) {
+        self.keep_open = true;
+    }
+
+    /// Widgets in `body` can only be used when `yes` is true.
+    pub fn enabled<R>(&mut self, yes: bool, body: impl FnOnce(&mut Ui) -> R) -> R {
+        let outside = self.disabled;
+        self.disabled |= !yes;
+        let result = body(self);
+        self.disabled = outside;
+        result
+    }
+
+    /// Names the next widget, so that it stays the same one when its text
+    /// changes: `ui.key("send").button(text)`.
+    pub fn key(&mut self, key: &str) -> &mut Self {
+        self.key = Some(key.to_owned());
+        self
     }
 
     /// Files that were just dropped on the window.
@@ -249,7 +346,9 @@ impl Ui {
 
     pub(crate) fn id(&mut self, kind: &str, name: &str) -> Id {
         let mut h = DefaultHasher::new();
-        (self.open.last().map(|(id, _)| id.0), kind, name).hash(&mut h);
+        let key = self.key.take();
+        let name = key.as_deref().unwrap_or(name);
+        (self.open.last().map(|(id, _)| id.0), kind, key.is_some(), name).hash(&mut h);
         let n = self.seen.entry(h.finish()).or_default();
         *n += 1;
         n.hash(&mut h);
@@ -263,6 +362,23 @@ impl Ui {
         self.area.y += h;
         self.area.h = (self.area.h - h).max(0.0);
         r
+    }
+
+    /// False behind a dialog, and for what is disabled.
+    pub(crate) fn live(&self) -> bool {
+        !self.disabled && self.inside == self.modal
+    }
+
+    /// Like `node`, for what can be used. Shows it when it is disabled.
+    pub(crate) fn widget(&mut self, role: Role, name: &str, r: Rect, actions: &[Action]) -> Node {
+        let mut n = self.node(role, name, r);
+        if self.disabled {
+            n.set_disabled();
+            self.paint.shade(r, self.behind, 0.6);
+        } else {
+            actions.iter().for_each(|a| n.add_action(*a));
+        }
+        n
     }
 
     pub(crate) fn node(&self, role: Role, name: &str, r: Rect) -> Node {
@@ -304,17 +420,36 @@ impl Ui {
     }
 
     pub(crate) fn spot(&mut self, id: Id, rect: Rect, focus: Option<Id>, pointer: Pointer) {
+        if self.live() {
+            self.always_spot(id, rect, focus, pointer);
+        }
+    }
+
+    /// Also works behind a dialog, for the buttons of the window.
+    pub(crate) fn always_spot(&mut self, id: Id, rect: Rect, focus: Option<Id>, pointer: Pointer) {
         self.spots.push(Spot { id, rect: rect.intersect(self.clip), focus, pointer });
     }
 
     /// Puts the widget in the Tab order.
-    pub(crate) fn focusable(&mut self, id: Id, rect: Rect) {
-        self.order.push((id, rect, self.region));
+    pub(crate) fn focusable(&mut self, id: Id, rect: Rect, kind: Kind) {
+        if self.live() {
+            self.order.push(Stop { id, rect, region: self.region, kind });
+        }
+    }
+
+    /// Keys are for this widget now.
+    pub(crate) fn takes_keys(&self, id: Id) -> bool {
+        self.live() && self.focus == Some(id)
     }
 
     /// The widget was clicked, or Enter or Space was pressed on it, or a
     /// screen reader asked for it.
     pub(crate) fn activated(&mut self, id: Id) -> bool {
+        self.live() && self.always_activated(id)
+    }
+
+    /// Also works behind a dialog, for the buttons of the window.
+    pub(crate) fn always_activated(&mut self, id: Id) -> bool {
         let yes = match &self.event {
             Some(Event::Release) => self.pressed == Some(id) && self.hover == Some(id),
             Some(Event::Key { key: Key::Enter | Key::Space, repeat: false, mods }) => {
@@ -423,6 +558,8 @@ impl Ui {
                     }
                     // The buttons of the window leave the focus alone.
                     Some((_, None)) => {}
+                    // A click beside a dialog leaves the focus in it.
+                    None if self.modal.is_some() => {}
                     _ => self.focus = spot.and_then(|s| s.1),
                 }
             }
@@ -444,17 +581,29 @@ impl Ui {
                     self.pressed = None;
                 }
             }
-            Event::Access(r) if r.action == Action::Focus => self.focus = Some(r.target_node),
+            Event::Access(r)
+                if r.action == Action::Focus && self.order.iter().any(|o| o.id == r.target_node) =>
+            {
+                self.focus = Some(r.target_node);
+            }
             _ => {}
         }
         let released = matches!(event, Event::Release);
+        let close = matches!(event, Event::Close);
         self.paint.on = false;
         self.pass(Some(event), screen);
         let left = self.event.take();
         if released {
             self.pressed = None;
+            self.grab = None;
         }
-        self.files.clear();
+        if close {
+            self.commands.push(if self.keep_open { Command::Show } else { Command::Close });
+        }
+        if std::mem::take(&mut self.ask_close) {
+            self.event(Event::Close, screen);
+            return true;
+        }
         left.is_none_or(|e| self.default(&e))
     }
 
@@ -463,20 +612,72 @@ impl Ui {
         self.paint.on = true;
         // Again when the first time moved something, for example a scroll
         // position that was too far down.
-        for _ in 0..3 {
+        for _ in 0..4 {
             self.wake = None;
-            let scroll = self.scroll.clone();
-            let hover = self.hover;
+            let before = (self.scroll.clone(), self.heights.clone(), self.hover);
             self.pass(None, screen);
             self.hover = self.spot_at_pointer().map(|s| s.id);
-            if self.scroll == scroll && self.hover == hover {
+            if (&self.scroll, &self.heights, self.hover) == (&before.0, &before.1, before.2) {
                 break;
             }
         }
     }
 
     fn pass(&mut self, event: Option<Event>, screen: Screen) {
+        self.keep_open = false;
+        self.run(event, screen);
+        // When a dialog opened or closed, other widgets can be used now.
+        for _ in 0..4 {
+            self.files.clear();
+            if !self.dialogs_changed() {
+                break;
+            }
+            self.run(None, screen);
+        }
+        if std::mem::take(&mut self.fresh) {
+            let first = self.order.iter().find(|o| o.kind != Kind::Button).or(self.order.first());
+            self.focus = first.map(|o| o.id);
+        }
+        match self.order.iter().position(|o| Some(o.id) == self.focus) {
+            Some(i) => self.focus_place = i,
+            // The widget is gone. Tab goes on from where it was.
+            None => self.focus = None,
+        }
+    }
+
+    fn dialogs_changed(&mut self) -> bool {
+        let top = self.dialogs.last().copied();
+        if top == self.modal {
+            return false;
+        }
+        while let Some(&(id, focus, place)) = self.before.last()
+            && !self.dialogs.contains(&id)
+        {
+            (self.focus, self.focus_place) = (focus, place);
+            self.fresh = false;
+            self.before.pop();
+        }
+        for &id in &self.dialogs {
+            if !self.before.iter().any(|b| b.0 == id) {
+                self.before.push((id, self.focus, self.focus_place));
+                (self.focus, self.focus_place) = (None, 0);
+                self.fresh = true;
+            }
+        }
+        self.modal = top;
+        self.pressed = None;
+        self.grab = None;
+        true
+    }
+
+    fn run(&mut self, event: Option<Event>, screen: Screen) {
+        self.closing = matches!(event, Some(Event::Close));
         self.event = event;
+        self.disabled = false;
+        self.inside = None;
+        self.key = None;
+        self.behind = self.theme.back;
+        self.dialogs.clear();
         self.area = self.window();
         self.region = None;
         self.row = None;
@@ -503,13 +704,28 @@ impl Ui {
         self.fields.retain(|id, _| seen.iter().any(|(n, _)| n == id));
         let regions = &self.regions;
         self.scroll.retain(|id, _| regions.iter().any(|r| r.id == *id));
+        let dialogs = &self.dialogs;
+        self.heights.retain(|id, _| dialogs.contains(id));
         for i in 0..self.regions.len() {
             self.scroll_by(i, 0.0);
         }
-        match self.order.iter().position(|o| Some(o.0) == self.focus) {
-            Some(i) => self.focus_place = i,
-            // The widget is gone. Tab goes on from where it was.
-            None => self.focus = None,
+        if let Some(top) = self.dialogs.last().copied() {
+            self.only_node(top);
+        }
+    }
+
+    /// Leaves only one node and what is in it, directly in the window.
+    fn only_node(&mut self, top: Id) {
+        let mut keep = HashSet::from([ROOT, top]);
+        // A node comes after what is in it, so parents are met first.
+        for (id, node) in self.nodes.iter().rev() {
+            if *id != ROOT && keep.contains(id) {
+                keep.extend(node.children());
+            }
+        }
+        self.nodes.retain(|n| keep.contains(&n.0));
+        if let Some((_, root)) = self.nodes.last_mut() {
+            root.set_children(vec![top]);
         }
     }
 
@@ -518,7 +734,7 @@ impl Ui {
         match *event {
             Event::Wheel(d) => {
                 let at = self.pointer.unwrap_or((-1.0, -1.0));
-                let mut region = self.regions.iter().rposition(|r| r.view.contains(at));
+                let mut region = self.regions.iter().rposition(|r| r.live && r.view.contains(at));
                 while let Some(i) = region {
                     if self.scroll_by(i, d) {
                         return true;
@@ -537,7 +753,7 @@ impl Ui {
                     (None, false) => self.focus_place % n,
                     (_, true) => (self.focus_place + n - 1) % n,
                 };
-                let (id, rect, region) = self.order[i];
+                let Stop { id, rect, region, .. } = self.order[i];
                 self.focus = Some(id);
                 self.focus_place = i;
                 self.entered = true;
@@ -545,8 +761,8 @@ impl Ui {
                 true
             }
             Event::Key { key, .. } => {
-                let inside = self.order.iter().find(|o| Some(o.0) == self.focus).and_then(|o| o.2);
-                let Some(i) = inside.or((!self.regions.is_empty()).then_some(0)) else {
+                let inside = self.order.iter().find(|o| Some(o.id) == self.focus).and_then(|o| o.region);
+                let Some(i) = inside.or(self.regions.iter().position(|r| r.live)) else {
                     return true;
                 };
                 let page = (self.regions[i].view.h - STEP).max(STEP);
@@ -562,13 +778,13 @@ impl Ui {
                 true
             }
             Event::Access(ref r) => {
-                let region = self.regions.iter().position(|x| x.id == r.target_node);
+                let region = self.regions.iter().position(|x| x.live && x.id == r.target_node);
                 match (r.action, region) {
                     (Action::ScrollDown, Some(i)) => _ = self.scroll_by(i, self.regions[i].view.h),
                     (Action::ScrollUp, Some(i)) => _ = self.scroll_by(i, -self.regions[i].view.h),
                     (Action::Focus | Action::ScrollIntoView, _) => {
-                        let found = self.order.iter().find(|o| o.0 == r.target_node);
-                        if let Some(&(_, rect, region)) = found {
+                        let found = self.order.iter().find(|o| o.id == r.target_node);
+                        if let Some(&Stop { rect, region, .. }) = found {
                             self.reveal(rect, region);
                         }
                     }
@@ -630,7 +846,7 @@ impl Ui {
             nodes: self.nodes.clone(),
             tree: Some(info),
             tree_id: TreeId::ROOT,
-            focus: self.focus.unwrap_or(ROOT),
+            focus: self.focus.or(self.modal).unwrap_or(ROOT),
         }
     }
 

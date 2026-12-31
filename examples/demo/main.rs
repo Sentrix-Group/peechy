@@ -42,6 +42,12 @@ fn pictures(folder: &Path) -> Result<(), peechy::Error> {
         let first = start.elapsed();
         ui.save_png(folder.join(format!("{name}-1-atas.png")))?;
 
+        // Sound cannot be used, and there is nothing to stop yet.
+        app.notify = false;
+        ui.draw(|ui| app.screen(ui));
+        ui.save_png(folder.join(format!("{name}-4-mati.png")))?;
+        app.notify = true;
+
         // The bottom, with the keyboard on the button and halfway a transfer.
         ui.event(Event::Move(w / 2.0, h / 2.0), |ui| app.screen(ui));
         ui.event(Event::Wheel(5000.0), |ui| app.screen(ui));
@@ -50,7 +56,8 @@ fn pictures(folder: &Path) -> Result<(), peechy::Error> {
         }
         ui.event(key(Key::Down), |ui| app.screen(ui));
         ui.event(key(Key::Tab), |ui| app.screen(ui));
-        ui.event(key(Key::Enter), |ui| app.screen(ui));
+        app.sending = Some(screen::Sending::halfway(462));
+        app.status = "Mengirim ke Xiaomi 14T Pro.";
         ui.wait(Duration::from_millis(3700));
         ui.event(Event::Leave, |ui| app.screen(ui));
         ui.draw(|ui| app.screen(ui));
@@ -61,6 +68,16 @@ fn pictures(folder: &Path) -> Result<(), peechy::Error> {
             ui.draw(|ui| app.screen(ui));
         }
         println!("{name}: first {first:.1?}, then {:.2?} each", start.elapsed() / 100);
+
+        ui.event(Event::Close, |ui| app.screen(ui));
+        ui.draw(|ui| app.screen(ui));
+        ui.save_png(folder.join(format!("{name}-5-keluar.png")))?;
+        ui.event(key(Key::Escape), |ui| app.screen(ui));
+        app.sending = None;
+        app.sent = 0.0;
+        app.status = "Dibatalkan.";
+        ui.draw(|ui| app.screen(ui));
+        ui.save_png(folder.join(format!("{name}-6-diam.png")))?;
 
         ui.event(Event::FilesOver(true), |ui| app.screen(ui));
         ui.draw(|ui| app.screen(ui));

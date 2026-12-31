@@ -7,7 +7,8 @@ A small desktop UI library in Rust. Say "pea-chee". [Bahasa Indonesia](README.id
 It is an early version. It is not on crates.io yet, and the API still changes.
 
 - Draws on the CPU. No web view, no GPU.
-- Buttons, switches, lists, a text field, a progress bar and its own title bar.
+- Buttons, switches, lists, dialogs, a text field, a progress bar and its own
+  title bar.
 - Works with the keyboard and gives screen readers a description of the window.
 - Colours, sizes and fonts are in a theme. [The same demo in another theme](docs/plain.png).
 - Screens can be tested without opening a window.

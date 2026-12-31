@@ -1,8 +1,9 @@
 //! The real window: winit for the window, softbuffer for the pixels.
 
 use crate::ui::{Clipboard, Pointer, STEP};
-use crate::{Command, Edge, Event, Key, Mods, Theme, Ui};
-use std::{fmt, num::NonZeroU32, rc::Rc, time::Instant};
+use crate::{Command, Edge, Event, Key, Mods, Theme, Ui, Waker};
+use std::time::{Duration, Instant};
+use std::{fmt, num::NonZeroU32, rc::Rc};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize},
@@ -11,6 +12,21 @@ use winit::{
     keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     window::{CursorIcon, ResizeDirection, WindowId},
 };
+
+/// Pictures asked for by other threads come at most this often.
+const PACE: Duration = Duration::from_millis(16);
+
+/// What reaches the window from other threads.
+enum Outside {
+    Access(accesskit_winit::Event),
+    Wake,
+}
+
+impl From<accesskit_winit::Event> for Outside {
+    fn from(e: accesskit_winit::Event) -> Self {
+        Self::Access(e)
+    }
+}
 
 /// The window could not be opened or drawn.
 #[derive(Debug)]
@@ -49,14 +65,17 @@ impl Window {
 /// Opens the window and returns when it is closed. `screen` is called for
 /// every event and every picture.
 pub fn run(window: Window, theme: Theme, screen: impl FnMut(&mut Ui)) -> Result<(), Error> {
-    let events = EventLoop::<accesskit_winit::Event>::with_user_event().build().map_err(error)?;
+    let events = EventLoop::<Outside>::with_user_event().build().map_err(error)?;
     let clipboard = match arboard::Clipboard::new() {
         Ok(c) => Clipboard::System(c),
         // Then copy and paste only work inside this window.
         Err(_) => Clipboard::Memory(String::new()),
     };
+    let proxy = events.create_proxy();
+    // Fails after the window closed. Then there is nothing to wake.
+    let waker = Waker::new(move || _ = proxy.send_event(Outside::Wake));
     let mut app = App {
-        ui: Ui::new(&window.name, theme, clipboard),
+        ui: Ui::new(&window.name, theme, clipboard, waker),
         settings: window,
         screen,
         proxy: events.create_proxy(),
@@ -82,7 +101,7 @@ struct App<F> {
     ui: Ui,
     settings: Window,
     screen: F,
-    proxy: EventLoopProxy<accesskit_winit::Event>,
+    proxy: EventLoopProxy<Outside>,
     open: Option<Open>,
     mods: ModifiersState,
     start: Instant,
@@ -126,6 +145,7 @@ impl<F: FnMut(&mut Ui)> App<F> {
         self.ui.maximized = o.window.is_maximized();
         self.ui.time = self.start.elapsed();
         self.ui.resize(size.width, size.height, o.window.scale_factor() as f32);
+        self.ui.waker().done();
         self.ui.draw(&mut self.screen);
         let ui = &self.ui;
 
@@ -173,6 +193,14 @@ impl<F: FnMut(&mut Ui)> App<F> {
                 Command::Menu => {
                     let (x, y) = self.ui.pointer.unwrap_or_default();
                     o.window.show_window_menu(LogicalPosition::new(x, y));
+                }
+                Command::Show => {
+                    if o.window.is_minimized() == Some(true) {
+                        o.window.set_minimized(false);
+                    }
+                    if !o.window.has_focus() {
+                        o.window.focus_window();
+                    }
                 }
                 Command::Close => events.exit(),
             }
@@ -267,11 +295,13 @@ fn by_place(key: PhysicalKey) -> Option<char> {
         PhysicalKey::Code(KeyCode::KeyC) => Some('c'),
         PhysicalKey::Code(KeyCode::KeyV) => Some('v'),
         PhysicalKey::Code(KeyCode::KeyX) => Some('x'),
+        PhysicalKey::Code(KeyCode::KeyY) => Some('y'),
+        PhysicalKey::Code(KeyCode::KeyZ) => Some('z'),
         _ => None,
     }
 }
 
-impl<F: FnMut(&mut Ui)> ApplicationHandler<accesskit_winit::Event> for App<F> {
+impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.open.is_none()
             && let Err(e) = self.open(events)
@@ -296,7 +326,17 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<accesskit_winit::Event> for App<F> {
         });
     }
 
-    fn user_event(&mut self, events: &ActiveEventLoop, event: accesskit_winit::Event) {
+    fn user_event(&mut self, events: &ActiveEventLoop, event: Outside) {
+        let Outside::Access(event) = event else {
+            // Not at once when the last picture is very new.
+            let next = self.ui.time + PACE;
+            if self.start.elapsed() < next {
+                self.ui.wake = Some(self.ui.wake.map_or(next, |w| w.min(next)));
+            } else if let Some(o) = &self.open {
+                o.window.request_redraw();
+            }
+            return;
+        };
         match event.window_event {
             accesskit_winit::WindowEvent::InitialTreeRequested => {
                 if let Some(o) = &mut self.open {
@@ -314,7 +354,7 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<accesskit_winit::Event> for App<F> {
         o.access.process_event(&o.window, &event);
         let scale = o.window.scale_factor();
         match event {
-            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::CloseRequested => self.event(events, Event::Close),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.draw() {
                     self.error = Some(e);

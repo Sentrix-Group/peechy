@@ -1,12 +1,49 @@
 //! The screen of the demo. All names, files and speeds are made up, and
 //! nothing is sent.
 
-use peechy::{Align, Image, Item, Painter, Rect, Style, Theme, TitleBar, Ui};
-use std::time::Duration;
+use peechy::{Align, Image, Item, Painter, Rect, Style, Theme, TitleBar, Ui, Waker};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 const GOLD: u32 = 0xd4b483;
-/// How long the pretended transfer takes.
-const TRIP: f32 = 8.0;
+/// A pretended transfer in its own thread. It only counts.
+pub struct Sending {
+    /// From 0 to 1000.
+    sent: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Sending {
+    fn start(trip: Duration, window: Waker) -> Self {
+        let new = Self::halfway(0);
+        let (sent, stop) = (new.sent.clone(), new.stop.clone());
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                let part = (start.elapsed().as_secs_f32() / trip.as_secs_f32()).min(1.0);
+                sent.store((part * 1000.0) as u32, Ordering::Relaxed);
+                window.wake();
+                if part >= 1.0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+        new
+    }
+
+    /// Without a thread, for pictures that are always the same.
+    pub fn halfway(sent: u32) -> Self {
+        Self { sent: Arc::new(sent.into()), stop: Arc::default() }
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Everything the app knows. The library keeps none of this.
 pub struct App {
@@ -18,8 +55,12 @@ pub struct App {
     pub name: String,
     pub files: Vec<(String, String)>,
     pub chosen: Option<usize>,
-    pub sending: Option<Duration>,
+    /// How long the pretended transfer takes.
+    pub trip: Duration,
+    pub sending: Option<Sending>,
     pub sent: f32,
+    /// The question before the window closes.
+    pub leaving: bool,
     pub status: &'static str,
     logo: Image,
     parcel: Image,
@@ -45,8 +86,10 @@ impl App {
                 file("daftar belanja.txt", "2 KB"),
             ],
             chosen: None,
+            trip: Duration::from_secs(8),
             sending: None,
             sent: 0.0,
+            leaving: false,
             status: "Belum ada yang dikirim.",
             logo: Image::from_png(include_bytes!("logo.png")).expect("logo.png"),
             parcel: Image::from_png(include_bytes!("parcel.png")).expect("parcel.png"),
@@ -61,6 +104,15 @@ impl App {
             buttons: ["Kecilkan ke taskbar", "Besarkan", "Kembalikan ukuran", "Tutup jendela"],
         };
         ui.title_bar(&bar, &mut self.menu);
+        // On every screen, or a transfer would never end on another one.
+        if let Some(s) = &self.sending {
+            let sent = s.sent.load(Ordering::Relaxed);
+            self.sent = sent as f32 / 1000.0;
+            if sent >= 1000 {
+                self.sending = None;
+                self.status = "Terkirim ke Xiaomi 14T Pro.";
+            }
+        }
         for path in ui.dropped_files() {
             let name = path.file_name().unwrap_or(path.as_os_str());
             self.files.push((name.to_string_lossy().into_owned(), "baru".into()));
@@ -74,6 +126,29 @@ impl App {
         if ui.files_over() {
             drop_here(ui);
         }
+        if ui.closing() && self.sending.is_some() {
+            ui.keep_open();
+            self.leaving = true;
+        }
+        // No need to ask any more when the transfer is ready.
+        self.leaving &= self.sending.is_some();
+        if self.leaving {
+            self.ask_to_leave(ui);
+        }
+    }
+
+    fn ask_to_leave(&mut self, ui: &mut Ui) {
+        let text = "Transfer masih berjalan dan akan berhenti.";
+        let mut stay = false;
+        let escape = ui.dialog("Keluar dari srsendd?", text, |ui| {
+            ui.row_of(2, |ui| {
+                if ui.danger("Keluar") {
+                    ui.close();
+                }
+                stay = ui.primary("Lanjutkan");
+            });
+        });
+        self.leaving = !(stay || escape);
     }
 
     fn settings(&mut self, ui: &mut Ui) {
@@ -82,7 +157,8 @@ impl App {
             self.english = !self.english;
         }
         ui.switch("Notifikasi", "", &mut self.notify);
-        ui.switch("Suara", "", &mut self.sound);
+        // Without notifications there is no sound to choose.
+        ui.enabled(self.notify, |ui| ui.switch("Suara", "", &mut self.sound));
         ui.space(18.0);
 
         ui.heading("File");
@@ -105,27 +181,21 @@ impl App {
     }
 
     fn transfer(&mut self, ui: &mut Ui) {
-        let now = ui.time();
-        if let Some(start) = self.sending {
-            self.sent = (now.saturating_sub(start).as_secs_f32() / TRIP).min(1.0);
-            if self.sent < 1.0 {
-                ui.redraw_after(Duration::from_millis(33));
-            } else {
-                self.sending = None;
-                self.status = "Terkirim ke Xiaomi 14T Pro.";
-            }
-        }
-        let (sent, parcel) = (self.sent, &self.parcel);
+        let (sent, parcel, now) = (self.sent, &self.parcel, ui.time());
         let t = ui.theme().clone();
         ui.canvas(56.0, |p, r| track(p, r, &t, parcel, sent, now));
         ui.progress_with("Kemajuan kiriman", sent, 48.0, |p, r| barcode(p, r, t.empty, sent));
         ui.space(18.0);
         ui.row(|ui| {
-            if ui.primary("Kirim file") {
-                self.sending = Some(now);
+            let again = self.sending.is_none() && self.sent > 0.0;
+            let send = ui.key("kirim").primary(if again { "Kirim lagi" } else { "Kirim file" });
+            if send && self.sending.is_none() {
+                self.sending = Some(Sending::start(self.trip, ui.waker()));
+                self.sent = 0.0;
                 self.status = "Mengirim ke Xiaomi 14T Pro.";
             }
-            if ui.button("Batalkan") && self.sending.take().is_some() {
+            if ui.enabled(self.sending.is_some(), |ui| ui.button("Batalkan")) {
+                self.sending = None;
                 self.sent = 0.0;
                 self.status = "Dibatalkan.";
             }

@@ -1,15 +1,74 @@
 //! The text field. The cursor, the selection and letters of several code
 //! points are handled by the editor of parley.
 
-use crate::ui::Pointer;
+use crate::ui::{Kind, Pointer};
 use crate::{Event, Id, Key, Mods, Rect, Style, Ui};
 use accesskit::{Action, ActionData, NodeId, Role, TextDirection, TextPosition, TextSelection};
 use parley::{Affinity, Cursor, PlainEditor, PlainEditorDriver, StyleProperty};
+use std::time::Duration;
 
 pub(crate) struct Field {
     editor: PlainEditor<()>,
     /// Pixels that are out of view at the left.
     scroll: f32,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// The kind of the last change, where it ended and when. None when the
+    /// next change has to be a step of its own.
+    last: Option<(Change, usize, Duration)>,
+    /// From before the input method began.
+    composing: Option<Step>,
+}
+
+/// What undo brings back: the text, and both ends of the selection.
+#[derive(Clone)]
+struct Step(String, usize, usize);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Typing,
+    Deleting,
+    Other,
+}
+
+/// How many steps a field remembers.
+const STEPS: usize = 200;
+/// After a pause like this, typing is a new step.
+const PAUSE: Duration = Duration::from_secs(2);
+
+impl Field {
+    fn step(&self) -> Step {
+        let s = self.editor.raw_selection();
+        Step(self.editor.text().to_string(), s.anchor().index(), s.focus().index())
+    }
+
+    /// Call after a change, with how it was before. Letters of one word are
+    /// one step.
+    fn remember(&mut self, before: Step, change: Change, now: Duration) {
+        let Step(text, _, at) = self.step();
+        if text == before.0 {
+            if change == Change::Other {
+                self.last = None;
+            }
+            return;
+        }
+        // With a selection the change also removed something.
+        let joins = change != Change::Other
+            && before.1 == before.2
+            && self.last.is_some_and(|(kind, end, when)| {
+                kind == change && end == before.2 && now.saturating_sub(when) < PAUSE
+            });
+        let word =
+            change == Change::Typing && before.0[..before.2].ends_with(' ') && !text[..at].ends_with(' ');
+        if !joins || word {
+            self.undo.push(before);
+            if self.undo.len() > STEPS {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.last = (change != Change::Other).then_some((change, at, now));
+    }
 }
 
 /// Without line breaks and control characters.
@@ -29,31 +88,58 @@ impl Ui {
         self.paint.text(name, Rect { h: 20.0, ..label }, bold);
         let r = self.take(t.button_height);
         let id = self.id("field", name);
-        self.focusable(id, r);
+        self.focusable(id, r, Kind::Other);
         self.spot(id, r, Some(id), Pointer::Text);
         let inner = Rect::new(r.x + 14.0, r.y, (r.w - 28.0).max(1.0), r.h);
 
         let mut field = self.fields.remove(&id).unwrap_or_else(|| {
             let mut editor = PlainEditor::new(t.text_size);
             editor.edit_styles().insert(StyleProperty::FontFamily(self.paint.text.family()));
-            Field { editor, scroll: 0.0 }
+            Field { editor, scroll: 0.0, undo: vec![], redo: vec![], last: None, composing: None }
         });
         if field.editor.get_scale() != self.paint.scale {
             field.editor.set_scale(self.paint.scale);
         }
         if field.editor.text() != value.as_str() {
+            // The app changed it, so older steps are about another text.
             field.editor.set_text(value);
+            field.undo.clear();
+            field.redo.clear();
+            (field.last, field.composing) = (None, None);
             self.drive(&mut field, |d| d.move_to_text_end());
         }
-        if self.focus == Some(id) {
+        if self.takes_keys(id) {
             if std::mem::take(&mut self.entered) {
                 self.drive(&mut field, |d| d.select_all());
             }
         } else if field.editor.is_composing() {
             self.drive(&mut field, |d| d.clear_compose());
+            if let Some(before) = field.composing.take() {
+                field.remember(before, Change::Other, self.time);
+            }
         }
         self.drive(&mut field, |d| d.refresh_layout());
-        self.edit(id, inner, &mut field);
+        let undo = self.undo_key(id);
+        if let Some(back) = undo {
+            self.undo(&mut field, back);
+        } else if self.event.is_some() {
+            let change = match &self.event {
+                Some(Event::Text(_)) => Change::Typing,
+                Some(Event::Key { key: Key::Backspace | Key::Delete, .. }) => Change::Deleting,
+                // Space comes as a key and as text, and only the text counts.
+                Some(Event::Key { key: Key::Space | Key::Char(_), mods, .. }) if !mods.command => {
+                    Change::Typing
+                }
+                _ => Change::Other,
+            };
+            let before = field.composing.take().unwrap_or_else(|| field.step());
+            self.edit(id, inner, &mut field);
+            if field.editor.is_composing() {
+                field.composing = Some(before);
+            } else {
+                field.remember(before, change, self.time);
+            }
+        }
 
         let changed = field.editor.text() != value.as_str();
         if changed {
@@ -65,6 +151,33 @@ impl Ui {
         changed
     }
 
+    /// True for undo and false for redo, when that was pressed here.
+    fn undo_key(&mut self, id: Id) -> Option<bool> {
+        let Some(Event::Key { key: Key::Char(c @ ('z' | 'y')), mods, .. }) = self.event else { return None };
+        if !self.takes_keys(id) || !mods.command || mods.alt {
+            return None;
+        }
+        self.event = None;
+        Some(c == 'z' && !mods.shift)
+    }
+
+    fn undo(&mut self, field: &mut Field, back: bool) {
+        // The input method first has to be ready.
+        if field.editor.is_composing() {
+            return;
+        }
+        let (from, to) = match back {
+            true => (&mut field.undo, &mut field.redo),
+            false => (&mut field.redo, &mut field.undo),
+        };
+        let Some(Step(text, anchor, focus)) = from.pop() else { return };
+        let s = field.editor.raw_selection();
+        to.push(Step(field.editor.text().to_string(), s.anchor().index(), s.focus().index()));
+        field.last = None;
+        field.editor.set_text(&text);
+        self.drive(field, |d| d.select_byte_range(anchor, focus));
+    }
+
     fn drive(&mut self, field: &mut Field, f: impl FnOnce(&mut PlainEditorDriver<'_, ()>)) {
         let text = &mut self.paint.text;
         f(&mut field.editor.driver(&mut text.fonts, &mut text.layouts));
@@ -74,7 +187,7 @@ impl Ui {
         let x = self.pointer.map_or(0.0, |p| (p.0 - inner.x) * self.paint.scale + field.scroll);
         // There is one line, so any height in it will do.
         let y = field.editor.try_layout().map_or(1.0, |l| l.height() / 2.0);
-        let focused = self.focus == Some(id);
+        let focused = self.takes_keys(id);
         let Some(event) = self.event.take() else { return };
         match &event {
             Event::Press { clicks } if self.pressed == Some(id) => self.drive(field, |d| {
@@ -107,7 +220,7 @@ impl Ui {
                     self.event = Some(event);
                 }
             }
-            Event::Access(r) if r.target_node == id => match (r.action, &r.data) {
+            Event::Access(r) if r.target_node == id && self.live() => match (r.action, &r.data) {
                 (Action::SetValue, Some(ActionData::Value(s))) => self.drive(field, |d| {
                     d.clear_compose();
                     d.select_all();
@@ -263,7 +376,9 @@ impl Ui {
         let words = letters.iter().enumerate().filter(|(_, l)| l.word);
         run.set_word_starts(words.filter_map(|(i, _)| u8::try_from(i).ok()).collect::<Vec<_>>());
 
-        let mut node = self.node(Role::TextInput, name, r);
+        let actions =
+            [Action::Focus, Action::SetValue, Action::SetTextSelection, Action::ReplaceSelectedText];
+        let mut node = self.widget(Role::TextInput, name, r, &actions);
         node.set_value(editor.raw_text());
         if !hint.is_empty() {
             node.set_placeholder(hint);
@@ -277,9 +392,6 @@ impl Ui {
             anchor: at(selection.anchor().index()),
             focus: at(selection.focus().index()),
         });
-        for a in [Action::Focus, Action::SetValue, Action::SetTextSelection, Action::ReplaceSelectedText] {
-            node.add_action(a);
-        }
         self.open_node(id, node);
         self.add_node(run_id, run);
         self.close_node();
