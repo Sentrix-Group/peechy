@@ -31,12 +31,12 @@ guard let window = place() else {
 }
 print("place \(window)")
 
-func mouse(_ type: CGEventType, _ x: CGFloat, _ y: CGFloat, _ button: CGMouseButton = .left) {
+func mouse(_ type: CGEventType, _ x: CGFloat, _ y: CGFloat, _ button: CGMouseButton = .left, wait: UInt32 = 120_000) {
     let now = place() ?? window
     let at = CGPoint(x: now.minX + x, y: now.minY + y)
     CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: at, mouseButton: button)?
         .post(tap: .cghidEventTap)
-    usleep(120_000)
+    usleep(wait)
 }
 
 func click(_ x: CGFloat, _ y: CGFloat) {
@@ -73,8 +73,11 @@ check(copied == "satu\ndua", "typing two lines and copying, got \(copied ?? "not
 
 // Twice on the title bar makes it large.
 func double(_ x: CGFloat, _ y: CGFloat) {
-    click(x, y)
-    click(x, y)
+    mouse(.mouseMoved, x, y)
+    for _ in 1...2 {
+        mouse(.leftMouseDown, x, y, wait: 40_000)
+        mouse(.leftMouseUp, x, y, wait: 40_000)
+    }
     sleep(1)
 }
 double(150, 20)
