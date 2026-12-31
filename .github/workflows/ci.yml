@@ -46,8 +46,10 @@ jobs:
           target/release/examples/demo & demo=$!
           sleep 6
           screencapture -x shots/open.png || echo "no picture"
-          swift .github/window.swift "$demo"
+          result=0
+          swift .github/window.swift "$demo" || result=$?
           screencapture -x shots/menu.png || echo "no picture"
+          [ "$result" = 0 ]
           kill -0 "$demo"
           kill "$demo"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
