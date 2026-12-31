@@ -44,5 +44,7 @@ gulir, dan kursor teks.
 
 ## Lisensi
 
-Belum dipilih. Huruf JetBrains Mono memakai
+[MIT](LICENSE-MIT) atau [Apache 2.0](LICENSE-APACHE), bebas pilih.
+
+Huruf JetBrains Mono memakai
 [SIL Open Font License 1.1](assets/fonts/OFL.txt).

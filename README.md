@@ -44,5 +44,7 @@ position and the text cursor.
 
 ## License
 
-Not chosen yet. The font, JetBrains Mono, is under the
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.
+
+The font, JetBrains Mono, is under the
 [SIL Open Font License 1.1](assets/fonts/OFL.txt).
