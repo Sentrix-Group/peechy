@@ -1,6 +1,7 @@
 //! Tests that look inside, and what they share.
 
 mod layout;
+mod look;
 mod more;
 mod parts;
 mod ui;
@@ -37,6 +38,7 @@ impl<S> Test<S> {
     pub fn themed(w: f32, h: f32, theme: Theme, s: S, screen: fn(&mut S, &mut Ui)) -> Self {
         let mut ui = Headless::new(Window::new("App").size(w, h).theme(theme), 1.0);
         ui.ui.frame = false;
+        ui.ui.still = true;
         let mut new = Self { ui, s, screen };
         new.draw();
         new

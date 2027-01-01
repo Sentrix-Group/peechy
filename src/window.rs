@@ -23,6 +23,8 @@ const PACE: Duration = Duration::from_millis(16);
 enum Outside {
     Access(accesskit_winit::Event),
     Wake,
+    /// The user changed the look of the system.
+    Look(Look),
 }
 
 impl From<accesskit_winit::Event> for Outside {
@@ -30,6 +32,23 @@ impl From<accesskit_winit::Event> for Outside {
         Self::Access(e)
     }
 }
+
+/// What the system says about its look.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    dark: bool,
+    still: bool,
+}
+
+impl From<mundy::Preferences> for Look {
+    fn from(p: mundy::Preferences) -> Self {
+        Self { dark: p.color_scheme.is_dark(), still: p.reduced_motion.is_reduce() }
+    }
+}
+
+/// How long to wait for the system to say it, before the window opens.
+/// Without an answer the window is light, and changes when one comes.
+const ANSWER: Duration = Duration::from_millis(150);
 
 /// What [`run`] gives, so that `main` can return it.
 pub type Result = std::result::Result<(), Error>;
@@ -65,7 +84,8 @@ pub struct Window {
     pub(crate) name: String,
     pub(crate) size: (f32, f32),
     min_size: (f32, f32),
-    pub(crate) theme: Theme,
+    pub(crate) theme: Option<Theme>,
+    pub(crate) themes: Box<(Theme, Theme)>,
     pub(crate) icon: Option<Image>,
     pub(crate) words: Words,
 }
@@ -77,7 +97,8 @@ impl Window {
             name: name.to_owned(),
             size: (760.0, 560.0),
             min_size: (320.0, 240.0),
-            theme: Theme::default(),
+            theme: None,
+            themes: Box::new((Theme::light(), Theme::dark())),
             icon: None,
             words: Words::default(),
         }
@@ -93,9 +114,22 @@ impl Window {
         Self { min_size: (w, h), ..self }
     }
 
-    /// The colours, sizes and font.
+    /// Always this theme. Without it the window is light or dark, as the
+    /// system says.
     pub fn theme(self, theme: Theme) -> Self {
-        Self { theme, ..self }
+        Self { theme: Some(theme), ..self }
+    }
+
+    /// Other themes for a light and for a dark system, for example with a
+    /// colour of your own:
+    ///
+    /// ```
+    /// use peechy::{Color, Theme, Window};
+    /// let green = Color::hex(0x2e7d4f);
+    /// Window::new("Leaf").themes(Theme::light().accent(green), Theme::dark().accent(green));
+    /// ```
+    pub fn themes(self, light: Theme, dark: Theme) -> Self {
+        Self { themes: Box::new((light, dark)), ..self }
     }
 
     /// A small picture before the name in the title bar.
@@ -132,6 +166,13 @@ fn open(window: Window, screen: impl FnMut(&mut Ui)) -> Result {
     let proxy = events.create_proxy();
     // Fails after the window closed. Then there is nothing to wake.
     let waker = Waker::new(move || _ = proxy.send_event(Outside::Wake));
+    let asked = mundy::Interest::ColorScheme | mundy::Interest::ReducedMotion;
+    let look = mundy::Preferences::once_blocking(asked, ANSWER).map(Look::from).unwrap_or_default();
+    let tell = events.create_proxy();
+    // Stops when it is dropped.
+    let _changes = mundy::Preferences::subscribe(asked, move |p| {
+        _ = tell.send_event(Outside::Look(p.into()));
+    });
     let mut app = App {
         name: window.name.clone(),
         sizes: (window.size, window.min_size),
@@ -145,6 +186,7 @@ fn open(window: Window, screen: impl FnMut(&mut Ui)) -> Result {
         ime: false,
         error: None,
     };
+    (app.ui.dark, app.ui.still) = (look.dark, look.still);
     events.run_app(&mut app).map_err(error)?;
     app.error.map_or(Ok(()), Err)
 }
@@ -396,6 +438,15 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Outside) {
+        if let Outside::Look(look) = event {
+            if (look.dark, look.still) != (self.ui.dark, self.ui.still) {
+                (self.ui.dark, self.ui.still) = (look.dark, look.still);
+                if let Some(o) = &self.open {
+                    o.window.request_redraw();
+                }
+            }
+            return;
+        }
         let Outside::Access(event) = event else {
             // Not at once when the last picture is very new.
             let next = self.ui.time + PACE;

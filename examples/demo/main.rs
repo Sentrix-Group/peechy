@@ -1,6 +1,6 @@
 //! A pretended settings screen in the style of srsendd.
 //!
-//! `demo` opens the window, `demo --plain` uses the other theme, and
+//! `demo` opens the window, `demo --plain` uses the default look, and
 //! `demo --pictures FOLDER` draws to PNG files without a window.
 
 // No console next to the window.
@@ -23,7 +23,11 @@ fn main() -> peechy::Result {
     }
     let plain = args.iter().any(|a| a == "--plain");
     let mut app = screen::App::new();
-    screen::window(if plain { Theme::light() } else { Theme::pixel() }).run(move |ui| app.screen(ui))
+    let mut window = screen::window(Theme::pixel());
+    if plain {
+        window = window.themes(Theme::light(), Theme::dark());
+    }
+    window.run(move |ui| app.screen(ui))
 }
 
 /// A transfer that stands still, for pictures that are always the same.
@@ -47,6 +51,7 @@ fn pictures(folder: &Path) -> peechy::Result {
         ("skala-2", 760.0, 560.0, 2.0, Theme::pixel()),
         ("kecil", 480.0, 320.0, 1.0, Theme::pixel()),
         ("tema-polos", 760.0, 560.0, 1.0, Theme::light()),
+        ("tema-gelap", 760.0, 560.0, 1.0, Theme::dark()),
     ] {
         let save = |t: &Test<_>, n: &str| t.save_png(folder.join(format!("{name}-{n}.png")));
         let start = Instant::now();

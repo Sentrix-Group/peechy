@@ -4,7 +4,7 @@ Simple native Rust UI for desktop apps. No web view.
 
 Say "pea-chee". [Bahasa Indonesia](README.id.md)
 
-![The demo in the pixel theme](docs/demo.png)
+![The gallery in light](docs/light.png)
 
 It is an early version. It is not on crates.io yet, and the API still changes.
 
@@ -12,7 +12,8 @@ It is an early version. It is not on crates.io yet, and the API still changes.
 - Buttons, switches, lists, menus, dialogs, text fields, pictures, a progress bar
   and its own title bar.
 - Works with the keyboard and gives screen readers a description of the window.
-- Colours, sizes and fonts are in a theme. [The same demo in another theme](docs/plain.png).
+- Light or [dark](docs/dark.png) as the system has it, with one [accent colour](docs/accents.png)
+  you can change. There is also a [pixel theme](docs/demo.png).
 - Screens can be tested without opening a window.
 
 winit opens the window, parley shapes the text and accesskit talks to screen
@@ -22,11 +23,13 @@ readers.
 
 ```
 cargo run --release --example hello
+cargo run --release --example gallery
 cargo run --release --example demo
 cargo run --release --example demo -- --plain
 ```
 
-The demo looks like the settings of srsendd. It sends nothing.
+The gallery has every widget. The demo looks like the settings of srsendd, in the
+pixel theme or with `--plain` in the normal look. It sends nothing.
 
 ## Example
 

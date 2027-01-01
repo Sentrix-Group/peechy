@@ -2,7 +2,9 @@
 //! screen readers. The widgets are in `widgets.rs` and `field.rs`.
 
 use crate::field::Field;
+use crate::frame::Buttons;
 use crate::layout::{Extra, Flow, Gap, Page, hash};
+use crate::motion::{Glide, Part};
 use crate::overlay::{Lines, Menu, Tip, TipText};
 use crate::{Color, Event, Image, Painter, Rect, Theme, Waker, Window, Words, test::Key};
 use accesskit::{Action, ActionData, Affine, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
@@ -129,6 +131,18 @@ impl Clipboard {
 /// the cursor in text. The rest is the app's.
 pub struct Ui {
     pub(crate) theme: Theme,
+    /// For a light and for a dark system.
+    themes: Box<(Theme, Theme)>,
+    /// Used instead of both.
+    fixed: Option<Theme>,
+    /// The theme changed, so what was drawn is out of date.
+    restyled: bool,
+    /// The system is dark.
+    pub(crate) dark: bool,
+    /// Nothing glides, because the system or a test wants that.
+    pub(crate) still: bool,
+    pub(crate) glides: HashMap<(Id, Part), Glide>,
+    pub(crate) buttons: Buttons,
     pub(crate) paint: Painter,
     pub(crate) name: String,
     pub(crate) icon: Option<Image>,
@@ -137,7 +151,7 @@ pub struct Ui {
     pub(crate) frame: bool,
     size: (f32, f32),
     pub(crate) maximized: bool,
-    active: bool,
+    pub(crate) active: bool,
     pub(crate) time: Duration,
     pub(crate) clipboard: Clipboard,
 
@@ -176,6 +190,8 @@ pub struct Ui {
     pub(crate) clip: Rect,
     pub(crate) flow: Option<Flow>,
     pub(crate) prev: Gap,
+    /// The row above this one in its group, and its colour.
+    pub(crate) row: Option<(Rect, Color)>,
     pub(crate) page: Option<Page>,
     /// The name is in the title bar.
     pub(crate) named: bool,
@@ -187,6 +203,10 @@ pub struct Ui {
     pub(crate) next: Extra,
     pub(crate) now: Extra,
     pub(crate) lines: Option<Lines>,
+    /// A list here is a menu of the window, without a box around it.
+    pub(crate) in_side: bool,
+    /// The width of a side that goes up beside the title bar.
+    pub(crate) side_title: Option<f32>,
     pub(crate) disabled: bool,
     /// The dialog that widgets are added to now.
     pub(crate) inside: Option<Id>,
@@ -226,12 +246,20 @@ pub(crate) fn bounds(r: Rect) -> accesskit::Rect {
 
 impl Ui {
     pub(crate) fn new(window: Window, clipboard: Clipboard, waker: Waker) -> Self {
-        let Window { name, theme, icon, words, .. } = window;
+        let Window { name, theme: fixed, themes, icon, words, .. } = window;
+        let theme = fixed.clone().unwrap_or_else(|| themes.0.clone());
         Self {
             paint: Painter::new(&theme),
             behind: theme.back,
             waker,
             theme,
+            themes,
+            fixed,
+            restyled: false,
+            dark: false,
+            still: false,
+            glides: HashMap::new(),
+            buttons: Buttons::of_system(),
             name,
             icon,
             words,
@@ -264,6 +292,7 @@ impl Ui {
             clip: Rect::default(),
             flow: None,
             prev: Gap::Start,
+            row: None,
             page: None,
             named: false,
             scope: 0,
@@ -272,6 +301,8 @@ impl Ui {
             next: Extra::default(),
             now: Extra::default(),
             lines: None,
+            in_side: false,
+            side_title: None,
             disabled: false,
             inside: None,
             dialogs: Vec::new(),
@@ -306,6 +337,28 @@ impl Ui {
     /// The colours and sizes, for what the app draws itself.
     pub fn theme(&self) -> &Theme {
         &self.theme
+    }
+
+    /// Changes the theme while the window is open. `None` goes back to the
+    /// themes of the window, which are light or dark like the system. It can
+    /// be called every time:
+    ///
+    /// ```no_run
+    /// use peechy::Theme;
+    /// let mut dark = false;
+    /// peechy::run("Lamp", move |ui| {
+    ///     ui.switch("Dark", &mut dark);
+    ///     ui.set_theme(if dark { Theme::dark() } else { Theme::light() });
+    /// })
+    /// .unwrap();
+    /// ```
+    pub fn set_theme(&mut self, theme: impl Into<Option<Theme>>) {
+        self.fixed = theme.into();
+        self.restyled |= !self.wanted().same(&self.theme);
+    }
+
+    fn wanted(&self) -> &Theme {
+        self.fixed.as_ref().unwrap_or(if self.dark { &self.themes.1 } else { &self.themes.0 })
     }
 
     /// The whole window.
@@ -409,7 +462,17 @@ impl Ui {
         let mut n = self.node(role, name, r);
         if self.disabled {
             n.set_disabled();
-            self.paint.shade(r, self.behind, 0.6);
+            match self.theme.pixel {
+                true => self.paint.shade(r, self.behind, 0.6),
+                // Not over the border of the group.
+                false if role == Role::Switch || self.row.is_some_and(|row| row.0 == r) => {
+                    self.paint.wash(r.inset(2.0), self.theme.radius, self.theme.card, 0.62);
+                }
+                false => {
+                    let radius = if role == Role::ListBoxOption { 0.0 } else { self.theme.radius };
+                    self.paint.wash(r, radius, self.behind, 0.55);
+                }
+            }
         } else {
             actions.iter().for_each(|a| n.add_action(*a));
         }
@@ -488,6 +551,9 @@ impl Ui {
             _ => self.asked(id, Action::Click).is_some(),
         };
         if yes {
+            if matches!(self.event, Some(Event::Key { .. })) {
+                self.tap(id);
+            }
             self.event = None;
         }
         yes
@@ -507,11 +573,15 @@ impl Ui {
 
     /// Shows the focus around `r`, if it is on this widget.
     pub(crate) fn ring(&mut self, id: Id, r: Rect) {
-        if self.keyboard && self.has_focus(id) {
+        if self.shows_focus(id) {
             let radius = self.theme.radius;
             let radius = if radius > 0.0 { radius + 4.0 } else { 0.0 };
             self.paint.round(r.inset(-4.0), radius, Some(2.0), self.theme.focus);
         }
+    }
+
+    pub(crate) fn shows_focus(&self, id: Id) -> bool {
+        self.keyboard && self.has_focus(id)
     }
 
     pub(crate) fn set_clip(&mut self, clip: Rect) {
@@ -683,14 +753,17 @@ impl Ui {
         for _ in 0..4 {
             self.wake = None;
             let before = (self.scroll.clone(), self.heights.clone(), self.after.clone(), self.hover);
+            self.glides.values_mut().for_each(|g| g.seen = false);
             self.pass(None, screen);
             self.hover = self.spot_at_pointer().map(|s| s.id);
-            if (&self.scroll, &self.heights, &self.after) == (&before.0, &before.1, &before.2)
+            if !self.restyled
+                && (&self.scroll, &self.heights, &self.after) == (&before.0, &before.1, &before.2)
                 && self.hover == before.3
             {
                 break;
             }
         }
+        self.glides.retain(|_, g| g.seen);
     }
 
     fn pass(&mut self, event: Option<Event>, screen: Screen) {
@@ -741,6 +814,15 @@ impl Ui {
     }
 
     fn run(&mut self, event: Option<Event>, screen: Screen) {
+        self.restyled = false;
+        if !self.wanted().same(&self.theme) {
+            let new = self.wanted().clone();
+            if !new.same_font(&self.theme) {
+                self.paint.text = crate::text::Text::new(&new);
+                self.fields.values_mut().for_each(|f| f.restyle(&self.paint.text, &new));
+            }
+            self.theme = new;
+        }
         self.closing = matches!(event, Some(Event::Close));
         self.event = event;
         self.disabled = false;
@@ -748,6 +830,8 @@ impl Ui {
         (self.next, self.now, self.lines) = Default::default();
         (self.prev, self.page, self.named, self.scope) = Default::default();
         self.behind = self.theme.back;
+        self.row = None;
+        self.side_title = None;
         self.dialogs.clear();
         self.area = self.window();
         self.region = None;

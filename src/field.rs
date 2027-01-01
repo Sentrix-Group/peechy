@@ -2,9 +2,11 @@
 //! letters of several code points are handled by the editor of parley.
 
 use crate::layout::Gap;
+use crate::motion::Part;
+use crate::text::Text;
 use crate::ui::{Id, Kind, Pointer};
 use crate::{
-    Event, Rect, Style, Ui,
+    Event, Rect, Style, Theme, Ui,
     test::{Key, Mods},
 };
 use accesskit::{Action, ActionData, NodeId, Role, TextDirection, TextPosition, TextSelection};
@@ -51,6 +53,16 @@ const SPACE: [char; 2] = [' ', '\n'];
 const PAD: f32 = 12.0;
 
 impl Field {
+    /// The font of another theme.
+    pub fn restyle(&mut self, text: &Text, theme: &Theme) {
+        let styles = self.editor.edit_styles();
+        styles.insert(StyleProperty::FontFamily(text.family()));
+        styles.insert(StyleProperty::FontSize(theme.text_size));
+        styles.insert(text.line_height(theme.text_size));
+        // A long link also has to stay inside.
+        styles.insert(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+    }
+
     fn step(&self) -> Step {
         let s = self.editor.raw_selection();
         Step(self.editor.text().to_string(), s.anchor().index(), s.focus().index())
@@ -116,22 +128,25 @@ impl Ui {
         let hint = self.now.hint.take().unwrap_or_default();
         let t = self.theme.clone();
         let label = self.take(26.0);
-        let bold = Style::new(t.text_size, t.text).weight(700.0);
+        let bold = match t.pixel {
+            true => Style::new(t.text_size, t.text).weight(700.0),
+            false => {
+                let color = if self.disabled { t.soft.with(self.behind, 0.55) } else { t.soft };
+                Style::new(t.small_size, color).weight(500.0)
+            }
+        };
         self.paint.text(name, Rect { h: 20.0, ..label }, bold);
         let id = self.id("field", name);
         let h = if tall { self.height_of(id, 120.0) } else { t.button_height };
         let r = self.take(h);
         self.focusable(id, r, Kind::Other);
         self.spot(id, r, Some(id), Pointer::Text);
-        let inner = Rect::new(r.x + 14.0, r.y, (r.w - 28.0).max(1.0), r.h);
+        let pad = if t.pixel { 14.0 } else { 11.0 };
+        let inner = Rect::new(r.x + pad, r.y, (r.w - 2.0 * pad).max(1.0), r.h);
 
         let mut field = self.fields.remove(&id).unwrap_or_else(|| {
-            let mut editor = PlainEditor::new(t.text_size);
-            editor.edit_styles().insert(StyleProperty::FontFamily(self.paint.text.family()));
-            // A long link also has to stay inside.
-            editor.edit_styles().insert(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
-            Field {
-                editor,
+            let mut new = Field {
+                editor: PlainEditor::new(t.text_size),
                 tall,
                 width: 0.0,
                 scroll: 0.0,
@@ -140,7 +155,9 @@ impl Ui {
                 last: None,
                 composing: None,
                 lines: None,
-            }
+            };
+            new.restyle(&self.paint.text, &t);
+            new
         });
         if field.editor.get_scale() != self.paint.scale {
             field.editor.set_scale(self.paint.scale);
@@ -425,13 +442,13 @@ impl Ui {
     }
 
     /// Where the text begins in the window, in pixels.
-    fn origin(&self, id: Id, inner: Rect, field: &Field) -> (f32, f32) {
+    fn origin(&mut self, id: Id, inner: Rect, field: &Field) -> (f32, f32) {
         let s = self.paint.scale;
         if field.tall {
             return (inner.x * s, ((inner.y + PAD - self.scroll_of(id)) * s).round());
         }
-        let h = field.editor.try_layout().map_or(0.0, |l| l.height());
-        (inner.x * s - field.scroll, ((inner.y + inner.h / 2.0) * s - h / 2.0).round())
+        let middle = field.editor.try_layout().map_or(0.0, |l| self.paint.text.middle(l));
+        (inner.x * s - field.scroll, ((inner.y + inner.h / 2.0) * s - middle).round())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -462,8 +479,19 @@ impl Ui {
             field.scroll = field.scroll.min(most).min(caret).max(caret - room).max(0.0);
         }
 
-        self.paint.round(r, t.radius, None, t.back);
-        self.paint.round(r, t.radius, Some(1.0), if focused { t.accent } else { t.border });
+        if t.pixel {
+            self.paint.fill(r, t.back);
+            self.paint.frame(r, 1.0, if focused { t.accent } else { t.border });
+        } else {
+            let (hover, _) = self.touch(id);
+            let focus = self.glide(id, Part::Focus, if focused { 1.0 } else { 0.0 }, 120);
+            // A soft edge of light around the one that gets the keys.
+            self.paint.wash(r.inset(-3.0), t.radius + 3.0, t.tint, focus);
+            self.paint.round(r, t.radius, None, t.card);
+            let hair = self.paint.hair();
+            let line = t.border.with(t.text, 0.3 * hover).with(t.accent, focus);
+            self.paint.round(r, t.radius, Some(hair), line);
+        }
         let outside = field.tall.then(|| self.begin_region(id, r, PAD));
         let editor = &field.editor;
         let clip = if field.tall { inner.inset(-2.0).intersect(r.inset(2.0)) } else { inner.inset(-2.0) };
@@ -515,7 +543,11 @@ impl Ui {
             self.end_region(outside, content);
         }
         self.close_node();
-        self.ring(id, r);
+        if t.pixel {
+            self.ring(id, r);
+        } else if self.shows_focus(id) {
+            self.paint.round(r, t.radius, Some(2.0), t.focus);
+        }
     }
 
     /// The field, with a part for every line in it. Leaves the node open.

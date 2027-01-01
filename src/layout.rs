@@ -1,5 +1,6 @@
 //! Where widgets go: the page, a side, rows, columns and the gaps.
 
+use crate::motion::Part;
 use crate::ui::{FADE, Pointer, Region, STEP};
 use crate::{Event, Rect, Ui};
 use accesskit::{Action, Node, NodeId, Role};
@@ -18,7 +19,7 @@ pub(crate) enum Gap {
     Start,
     Title,
     Heading,
-    /// A row with a line under it. These touch.
+    /// A row of a group. These touch.
     Row,
     Block,
 }
@@ -184,8 +185,15 @@ impl Ui {
         rest = Rect::new(rest.x + w, rest.y, rest.w - w, rest.h);
 
         let t = self.theme.clone();
-        self.paint.fill(r, t.panel);
-        self.paint.fill(Rect::new(r.right() - 1.0, r.y, 1.0, r.h), t.line);
+        // Up to the top of the window, when the title bar has nothing there.
+        let up = self.title.filter(|title| !t.pixel && !self.named && r.y <= title.bottom() && r.x == 0.0);
+        let all = up.map_or(r, |title| Rect::new(0.0, 0.0, r.w, title.h + r.h));
+        let hair = self.paint.hair();
+        self.side_title = up.map(|_| r.w);
+        self.paint.set_clip(self.window());
+        self.paint.fill(all, t.panel);
+        self.paint.fill(Rect::new(all.right() - hair, all.y, hair, all.h), t.line);
+        self.paint.set_clip(self.clip);
         let behind = std::mem::replace(&mut self.behind, t.panel);
         let id = self.id("side", "");
         let view = Rect { w: (r.w - 1.0).max(0.0), ..r };
@@ -194,11 +202,15 @@ impl Ui {
         self.regions.last_mut().expect("just made").fills = true;
         self.open_node(id, node);
         let pad = t.padding / 2.0;
-        let top = view.y + pad - self.scroll_of(id);
+        self.in_side = !t.pixel;
+        // Right below the title bar there is room already.
+        let above = if up.is_some() { 4.0 } else { pad };
+        let top = view.y + above - self.scroll_of(id);
         self.area = Rect::new(view.x + pad, top, (view.w - 2.0 * pad).max(1.0), f32::MAX);
         self.prev = Gap::Start;
         let result = body(self);
-        let content = self.area.y - top + 2.0 * pad;
+        let content = self.area.y - top + above + pad;
+        self.in_side = false;
         self.end_region(outside, content);
         self.close_node();
         self.behind = behind;
@@ -217,9 +229,11 @@ impl Ui {
         self.regions.last_mut().expect("just made").fills = true;
         self.open_node(id, node);
         let top = view.y + pad * 0.75 - self.scroll_of(id);
-        // Room for the scroll bar, also when there is none.
-        let w = (view.w - 2.0 * pad - 14.0).clamp(0.0, self.theme.max_width);
-        let x = view.x + pad.max((view.w - w) / 2.0 - 7.0);
+        // Room for the scroll bar, also when there is none. A thin one fits
+        // beside the content.
+        let bar = if self.theme.pixel { 14.0 } else { 0.0 };
+        let w = (view.w - 2.0 * pad - bar).clamp(0.0, self.theme.max_width);
+        let x = view.x + pad.max((view.w - w - bar) / 2.0);
         self.area = Rect::new(x, top, w, f32::MAX);
         self.prev = Gap::Start;
         let region = self.regions.len() - 1;
@@ -229,7 +243,17 @@ impl Ui {
     pub(crate) fn end_page(&mut self) {
         let Some(p) = self.page.take() else { return };
         let content = self.area.y - p.top + self.theme.padding * 1.75;
+        let id = self.regions[p.region].id;
+        let view = self.regions[p.region].view;
         self.end_region(p.outside, content);
+        // The title bar has no line of its own. One comes when something is
+        // out of view below it.
+        if !self.theme.pixel && self.title.is_some_and(|t| t.bottom() == view.y) {
+            let away = if self.scroll_of(id) > 0.5 { 1.0 } else { 0.0 };
+            let part = self.glide(id, Part::On, away, 120);
+            let line = Rect { h: self.paint.hair(), ..view };
+            self.paint.shade(line, self.theme.line, part);
+        }
         self.close_node();
     }
 
@@ -272,8 +296,9 @@ impl Ui {
         }
         // Something may stick out below.
         self.paint.fill(rest, self.theme.back);
-        self.paint.fill(Rect { h: 1.0, ..rest }, self.theme.line);
-        Rect { y: rest.y + 1.0, h: (rest.h - 1.0).max(0.0), ..rest }
+        let hair = self.paint.hair();
+        self.paint.fill(Rect { h: hair, ..rest }, self.theme.line);
+        Rect { y: rest.y + hair, h: (rest.h - hair).max(0.0), ..rest }
     }
 
     // ---- For widgets -----------------------------------------------------
@@ -284,6 +309,9 @@ impl Ui {
     pub(crate) fn begin(&mut self, gap: Gap, wide: Option<f32>) {
         self.now = std::mem::take(&mut self.next);
         self.end_cell();
+        if gap != Gap::Row || self.prev != Gap::Row || self.flow.is_some() {
+            self.row = None;
+        }
         if let Some(f) = &mut self.flow {
             let full = f.width;
             let rest = f.left + full - f.x;
@@ -317,7 +345,11 @@ impl Ui {
         }
         let t = &self.theme;
         let h = match (self.prev, gap) {
-            (Gap::Start, _) | (Gap::Row | Gap::Heading, Gap::Row) => 0.0,
+            (Gap::Start, _) | (Gap::Row, Gap::Row) => 0.0,
+            (Gap::Title, Gap::Heading) if !t.pixel => 20.0,
+            (Gap::Title, _) if !t.pixel => 12.0,
+            (Gap::Heading, _) if !t.pixel => 8.0,
+            (Gap::Heading, Gap::Row) => 0.0,
             (_, Gap::Title | Gap::Heading) => t.section_gap,
             (Gap::Heading, _) => 4.0,
             _ => t.gap,
@@ -397,7 +429,7 @@ impl Ui {
         let y = self.scroll_of(id).min(max);
         if max > 0.5 {
             if y < max - 0.5 && self.regions[i].edge == FADE {
-                let h = FADE.min(v.h / 3.0);
+                let h = if self.theme.pixel { FADE } else { 28.0 }.min(v.h / 3.0);
                 self.paint.fade(Rect::new(v.x, v.bottom() - h, v.w, h), self.behind);
             }
             self.scroll_bar(id, v, y, max);
@@ -419,7 +451,7 @@ impl Ui {
     fn scroll_bar(&mut self, region: NodeId, v: Rect, y: f32, max: f32) {
         let h = (v.h * v.h / (max + v.h)).max(24.0).min(v.h);
         let free = v.h - h;
-        let bar = Rect::new(v.right() - 9.0, v.y + free * (y / max), 4.0, h);
+        let mut bar = Rect::new(v.right() - 9.0, v.y + free * (y / max), 4.0, h);
         let id = NodeId(region.0 ^ (1 << 62));
         self.spot(id, Rect::new(v.right() - 14.0, v.y, 14.0, v.h), None, Pointer::Arrow);
         let held = self.live() && self.pressed == Some(id);
@@ -441,7 +473,16 @@ impl Ui {
             }
         }
         let on = held || self.hover == Some(id);
-        let color = if on { self.theme.accent } else { self.theme.selection };
-        self.paint.round(bar, self.theme.radius.min(2.0), None, color);
+        if self.theme.pixel {
+            let color = if on { self.theme.accent } else { self.theme.selection };
+            return self.paint.fill(bar, color);
+        }
+        // Thin at rest, and wide enough to hold when the pointer is there.
+        let wide = self.glide(id, Part::Width, if on { 8.0 } else { 4.0 }, 120);
+        let v = Rect { y: v.y + 5.0, h: (v.h - 10.0).max(1.0), ..v };
+        let h = h.min(v.h);
+        bar = Rect::new(v.right() - 3.0 - wide, v.y + (v.h - h) * (y / max), wide, h);
+        let part = 0.55 + (wide - 4.0) / 4.0 * 0.45;
+        self.paint.wash(bar, wide / 2.0, self.theme.off, part);
     }
 }

@@ -111,6 +111,7 @@ impl<S> Test<S> {
     ) -> Self {
         let mut new =
             Self { state, ui: Headless::new(window, scale), screen: Box::new(screen), closed: false };
+        new.ui.ui.still = true;
         new.draw();
         new
     }
@@ -290,6 +291,20 @@ impl<S> Test<S> {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        self.draw();
+    }
+
+    /// Lets colours and switches glide, as in a window. Without it every
+    /// picture shows how it ends. With it, [`Test::wait`] goes through the
+    /// steps.
+    pub fn animate(&mut self, yes: bool) {
+        self.ui.ui.still = !yes;
+        self.draw();
+    }
+
+    /// The system becomes dark or light.
+    pub fn dark(&mut self, yes: bool) {
+        self.ui.ui.dark = yes;
         self.draw();
     }
 

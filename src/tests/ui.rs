@@ -572,5 +572,5 @@ fn another_theme_works_with_the_same_screen() {
     let mut kit = Kit::new();
     let mut ui = Headless::new(window(700.0, 900.0, Theme::light()), 1.0);
     ui.draw(|ui| kit.screen(ui));
-    assert_eq!(ui.pixels().2[(890 * 700 + 5) * 4..][..3], [0xfa; 3]);
+    assert_eq!(ui.pixels().2[(890 * 700 + 5) * 4..][..3], Theme::light().back.0);
 }

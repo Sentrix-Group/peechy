@@ -1,7 +1,9 @@
 //! Shaping with parley, and glyph pictures made from the font outlines.
 
 use crate::Theme;
-use parley::{FontContext, FontFamily, FontWeight, GenericFamily, Layout, LayoutContext, StyleProperty};
+use parley::{
+    FontContext, FontFamily, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, StyleProperty,
+};
 use skrifa::{
     GlyphId, MetadataProvider,
     instance::{LocationRef, NormalizedCoord, Size},
@@ -34,12 +36,14 @@ pub struct Style {
     pub color: crate::Color,
     /// Left, in the middle or right.
     pub align: Align,
+    /// Every digit is equally wide, so a number that changes stands still.
+    pub tabular: bool,
 }
 
 impl Style {
     /// Normal weight, at the left.
     pub fn new(size: f32, color: crate::Color) -> Self {
-        Self { size, weight: 400.0, color, align: Align::Left }
+        Self { size, weight: 400.0, color, align: Align::Left, tabular: false }
     }
 
     /// 400 is normal, 700 bold, 800 extra bold.
@@ -50,6 +54,11 @@ impl Style {
     /// Left, in the middle or right.
     pub fn align(self, align: Align) -> Self {
         Self { align, ..self }
+    }
+
+    /// With digits that are all equally wide, for a number that changes.
+    pub fn tabular(self) -> Self {
+        Self { tabular: true, ..self }
     }
 }
 
@@ -74,18 +83,25 @@ impl Coverage {
     }
 }
 
-type LayoutKey = (String, u32, u32, u32, u32);
+type LayoutKey = (String, u32, u32, u32, u32, bool);
 /// Font, place in the font file, glyph, size, part of a pixel to the right,
 /// and the axes of a variable font.
 type GlyphKey = (u64, u32, u32, u32, u8, Vec<NormalizedCoord>);
+
+/// For a font, its size and its axes: a bold letter has other hints.
+type Hints = HashMap<(u64, u32, u32, Vec<NormalizedCoord>), Option<HintingInstance>>;
 
 pub(crate) struct Text {
     pub fonts: FontContext,
     pub layouts: LayoutContext<()>,
     family: Option<&'static str>,
+    /// More room between lines than the font asks for.
+    airy: bool,
+    /// Height of a capital letter, for a font size of 1.
+    caps: HashMap<(u64, u32), f32>,
     ready: HashMap<LayoutKey, Rc<Layout<()>>>,
     glyphs: HashMap<GlyphKey, Option<Rc<Coverage>>>,
-    hints: HashMap<(u64, u32, u32), Option<HintingInstance>>,
+    hints: Hints,
 }
 
 /// Glyphs are placed on a quarter of a pixel.
@@ -101,6 +117,8 @@ impl Text {
             fonts,
             layouts: LayoutContext::new(),
             family: theme.family,
+            airy: !theme.pixel,
+            caps: HashMap::new(),
             ready: HashMap::new(),
             glyphs: HashMap::new(),
             hints: HashMap::new(),
@@ -114,6 +132,32 @@ impl Text {
         }
     }
 
+    /// Large text needs less room between its lines.
+    pub fn line_height(&self, size: f32) -> StyleProperty<'static, ()> {
+        StyleProperty::LineHeight(match self.airy {
+            true => LineHeight::FontSizeRelative(if size > 16.0 { 1.3 } else { 1.45 }),
+            false => LineHeight::default(),
+        })
+    }
+
+    /// How far below the top of a line its middle is: half way a capital
+    /// letter. Fonts have very different room above and below.
+    pub fn middle(&mut self, layout: &Layout<()>) -> f32 {
+        let Some(line) = layout.lines().next() else { return 0.0 };
+        let cap = line.runs().next().map_or(0.0, |run| {
+            let (font, size) = (run.font(), run.font_size());
+            let cap = self.caps.entry((font.data.id(), font.index)).or_insert_with(|| {
+                skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+                    .ok()
+                    .and_then(|f| f.metrics(Size::new(1.0), LocationRef::default()).cap_height)
+                    .filter(|h| (0.4..1.0).contains(h))
+                    .unwrap_or(0.7)
+            });
+            *cap * size
+        });
+        line.metrics().baseline - cap / 2.0
+    }
+
     /// The text in pixels. Kept for the next picture.
     pub fn layout(&mut self, text: &str, style: &Style, scale: f32, w: Option<f32>) -> Rc<Layout<()>> {
         let key = (
@@ -122,15 +166,20 @@ impl Text {
             style.weight.to_bits(),
             scale.to_bits(),
             w.unwrap_or(-1.0).to_bits(),
+            style.tabular,
         );
         if let Some(l) = self.ready.get(&key) {
             return l.clone();
         }
-        let family = self.family();
+        let (family, height) = (self.family(), self.line_height(style.size));
         let mut b = self.layouts.ranged_builder(&mut self.fonts, text, scale, true);
         b.push_default(family);
         b.push_default(StyleProperty::FontSize(style.size));
         b.push_default(StyleProperty::FontWeight(FontWeight::new(style.weight)));
+        b.push_default(height);
+        if style.tabular {
+            b.push_default(parley::FontFeatures::from("\"tnum\""));
+        }
         let mut l = b.build(text);
         l.break_all_lines(w.map(|w| w * scale));
         if self.ready.len() > 1000 {
@@ -198,7 +247,7 @@ impl Text {
 }
 
 fn glyph(
-    hints: &mut HashMap<(u64, u32, u32), Option<HintingInstance>>,
+    hints: &mut Hints,
     font: &parley::FontData,
     id: u32,
     size: f32,
@@ -210,19 +259,18 @@ fn glyph(
     let mut pen = Pen(PathBuilder::new(), part);
     if let Some(outline) = outlines.get(GlyphId::new(id)) {
         let at = LocationRef::new(coords);
-        let hint = hints.entry((font.data.id(), font.index, size.to_bits())).or_insert_with(|| {
-            // Sharp from top to bottom, without changing the width of letters.
-            let target = Target::Smooth {
-                mode: SmoothMode::Light,
-                symmetric_rendering: true,
-                preserve_linear_metrics: true,
-            };
-            HintingInstance::new(&outlines, Size::new(size), at, target).ok()
-        });
-        let hinted = hint
-            .as_ref()
-            .filter(|_| coords.is_empty())
-            .is_some_and(|h| outline.draw(DrawSettings::hinted(h, false), &mut pen).is_ok());
+        let hint =
+            hints.entry((font.data.id(), font.index, size.to_bits(), coords.to_vec())).or_insert_with(|| {
+                // Sharp from top to bottom, without changing the width of letters.
+                let target = Target::Smooth {
+                    mode: SmoothMode::Light,
+                    symmetric_rendering: true,
+                    preserve_linear_metrics: true,
+                };
+                HintingInstance::new(&outlines, Size::new(size), at, target).ok()
+            });
+        let hinted =
+            hint.as_ref().is_some_and(|h| outline.draw(DrawSettings::hinted(h, false), &mut pen).is_ok());
         if !hinted {
             pen.0 = PathBuilder::new();
             outline.draw(DrawSettings::unhinted(Size::new(size), at), &mut pen).ok()?;

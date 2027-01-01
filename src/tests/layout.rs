@@ -292,7 +292,7 @@ fn a_dialog_lies_over_what_comes_later() {
         let second = t.node("Second").bounds().unwrap();
         let at = |v: f64| (v * f64::from(scale)) as usize;
         let inside = |x: f64, y: f64| pixel(&t, at(x), at(y));
-        assert_eq!(inside(second.x0 + 10.0, second.y0 + 10.0), theme.panel.0);
+        assert_eq!(inside(second.x0 + 10.0, second.y0 + 10.0), theme.float.0);
         // Darker twice, and nowhere the red as it was.
         assert!(inside(2.0, 2.0)[0] < 150 && inside(2.0, 2.0)[1] == 0);
         assert!(!t.ui.pixels().2.chunks(4).any(|p| p[..3] == red.0));
@@ -310,14 +310,4 @@ fn a_status_speaks_and_a_text_does_not() {
     });
     let live = |v: &str| t.ui.tree().nodes.into_iter().find(|n| n.1.value() == Some(v)).unwrap().1.live();
     assert_eq!((live("Quiet"), live("Spoken")), (None, Some(accesskit::Live::Polite)));
-}
-
-#[test]
-fn another_accent_can_be_read() {
-    for c in [0xffe000, 0x003080, 0x0a7d4f, 0xffffff, 0x000000] {
-        let t = Theme::light().accent(Color::hex(c));
-        let bright = |c: Color| c.0.iter().map(|v| i32::from(*v)).sum::<i32>();
-        assert!((bright(t.accent) - bright(t.on_accent)).abs() > 200, "{c:x}");
-        assert_eq!(t.back, Theme::light().back);
-    }
 }

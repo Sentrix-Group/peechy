@@ -1,13 +1,42 @@
 //! Our own title bar.
 
+use crate::motion::Part;
 use crate::ui::{Command, Kind, Pointer};
 use crate::{Align, Color, Event, Rect, Style, Ui, test::Key};
 use accesskit::{Action, Role};
 
 /// Below this width the title bar uses less space.
 const NARROW: f32 = 640.0;
-/// Width of a button of the window.
-const BUTTON: f32 = 46.0;
+
+/// How the buttons of a window look. People know them from their system.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Buttons {
+    /// Wide, up to the corner.
+    Windows,
+    /// Round places at the right.
+    Linux,
+    /// Three small discs at the left.
+    Mac,
+}
+
+impl Buttons {
+    pub fn of_system() -> Self {
+        match () {
+            () if cfg!(target_os = "macos") => Self::Mac,
+            () if cfg!(windows) => Self::Windows,
+            () => Self::Linux,
+        }
+    }
+
+    /// Width of the place for one of them, and the room beside them.
+    fn size(self) -> (f32, f32) {
+        match self {
+            Self::Windows => (46.0, 0.0),
+            Self::Linux => (34.0, 7.0),
+            Self::Mac => (20.0, 12.0),
+        }
+    }
+}
 
 /// The words of the library itself. A screen reader speaks them. They are
 /// English unless [`Window::words`](crate::Window::words) gets others.
@@ -44,41 +73,91 @@ impl Ui {
         let t = self.theme.clone();
         let r = self.take(t.title_height);
         self.title = Some(r);
-        self.paint.fill(r, t.panel);
-        self.paint.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0), t.line);
-
-        // Not in the Tab order, the system has keys for these.
-        let w = &self.words;
-        let max = if self.maximized { &w.restore } else { &w.maximize };
-        let names = [w.minimize.clone(), max.clone(), w.close.clone()];
-        let commands = [Command::Minimize, Command::Maximize, Command::Close];
-        for (i, (name, command)) in names.iter().zip(commands).enumerate() {
-            let x = r.right() - BUTTON * (3 - i) as f32;
-            self.window_button(name, command, Rect::new(x, r.y, BUTTON, r.h - 1.0));
+        if t.pixel {
+            self.paint.fill(r, t.panel);
+            self.paint.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0), t.line);
         }
         self.start_page(self.area, 0, "");
     }
 
     pub(crate) fn end_frame(&mut self) {
         self.end_page();
-        if let Some(r) = self.title.filter(|_| !self.named) {
+        let Some(r) = self.title else { return };
+        if !self.named {
             self.brand(r, true);
+        }
+        self.window_buttons(r);
+        // Windows draws the edge of a window itself, and a Mac its shadow.
+        if self.buttons == Buttons::Linux && !self.theme.pixel && !self.maximized {
+            let t = &self.theme;
+            let edge = t.line.with(t.text, 0.12);
+            self.paint.frame(self.window(), 0.7, edge);
+        }
+    }
+
+    /// How they look with this theme.
+    fn button_look(&self) -> Buttons {
+        if self.theme.pixel { Buttons::Windows } else { self.buttons }
+    }
+
+    /// Where the title bar is free: between these.
+    fn free_title(&self, r: Rect) -> (f32, f32) {
+        let look = self.button_look();
+        let (w, side) = look.size();
+        let all = 3.0 * w + side;
+        if look == Buttons::Mac { (all + 8.0, r.right() - 8.0) } else { (0.0, r.right() - all) }
+    }
+
+    fn window_buttons(&mut self, r: Rect) {
+        let look = self.button_look();
+        // Not in the Tab order, the system has keys for these.
+        let w = &self.words;
+        let max = if self.maximized { &w.restore } else { &w.maximize };
+        let names = [w.minimize.clone(), max.clone(), w.close.clone()];
+        let commands = [Command::Minimize, Command::Maximize, Command::Close];
+        let (w, side) = look.size();
+        for (i, (name, command)) in names.iter().zip(commands).enumerate() {
+            let x = match look {
+                Buttons::Mac => side + w * [1.0, 2.0, 0.0][i],
+                _ => r.right() - side - w * (3 - i) as f32,
+            };
+            let h = if self.theme.pixel { r.h - 1.0 } else { r.h };
+            self.window_button(name, command, Rect::new(x, r.y, w, h), look);
         }
     }
 
     /// The icon and the name. Gives where they end.
     fn brand(&mut self, r: Rect, name: bool) -> f32 {
         self.named = true;
-        let mut x = 14.0;
+        let t = self.theme.clone();
+        let (left, right) = self.free_title(r);
+        let mut x = left + 14.0;
         if let Some(icon) = &self.icon {
             self.paint.image(icon, icon.fit(Rect::new(x, ((r.h - 20.0) / 2.0).round(), 20.0, 20.0)));
-            x += 30.0;
+            x += if t.pixel { 30.0 } else { 28.0 };
         }
         if name {
-            let style = Style::new(15.0, self.theme.soft).weight(800.0);
+            let (style, h) = match t.pixel {
+                true => (Style::new(15.0, t.soft).weight(800.0), r.h - 2.0),
+                false => {
+                    let color = if self.active { t.text } else { t.dim };
+                    (Style::new(13.0, color).weight(600.0), r.h)
+                }
+            };
             let w = self.paint.text_width(&self.name, style) + 1.0;
-            let w = w.min(r.right() - 3.0 * BUTTON - x - 8.0);
-            self.paint.text(&self.name, Rect::new(x, 0.0, w, r.h - 2.0), style);
+            let mut right = right;
+            if let Some(side) = self.side_title {
+                // Above the side, where its texts begin.
+                if self.button_look() != Buttons::Mac {
+                    x += t.padding / 2.0;
+                }
+                right = side;
+            } else if self.button_look() != Buttons::Windows && self.icon.is_none() {
+                // In the middle, as on these systems.
+                x = ((r.w - w) / 2.0).min(right - w - 8.0).max(x);
+            }
+            let w = w.min(right - x - 8.0);
+            self.paint.text(&self.name, Rect::new(x, 0.0, w, h), style);
             x += w + 14.0;
         }
         x
@@ -96,13 +175,20 @@ impl Ui {
         let narrow = r.w < NARROW;
         let clip = self.clip;
         self.set_clip(self.window());
-        let (left, right) = (self.brand(r, !narrow), r.right() - 3.0 * BUTTON);
+        // Without an icon the tabs say enough.
+        let name = !narrow && (t.pixel || self.icon.is_some());
+        let (left, right) = (self.brand(r, name), self.free_title(r).1);
         let (pad, gap, size) = if narrow { (9.0, 0.0, 13.0) } else { (14.0, 4.0, 13.5) };
-        let style = Style::new(size, t.dim).weight(700.0).align(Align::Center);
+        let weight = if t.pixel { 700.0 } else { 500.0 };
+        let style = Style::new(size, t.dim).weight(weight).align(Align::Center);
         let width = |m: &&str| self.paint.text_width(m, style).ceil() + 2.0 * pad;
         let widths: Vec<f32> = names.iter().map(width).collect();
         let total = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
-        let mut x = left + ((right - left - total) / 2.0).max(0.0);
+        let mut x = match t.pixel {
+            true => left + ((right - left - total) / 2.0).max(0.0),
+            // In the middle of the window when there is room for it.
+            false => ((r.w - total) / 2.0).min(right - total).max(left),
+        };
         let all = Rect::new(x, r.y, total.min(right - x).max(0.0), r.h - 1.0);
 
         // One stop for Tab, the arrows go through it.
@@ -131,6 +217,14 @@ impl Ui {
         let node = self.widget(Role::TabList, &name, all, &[Action::Focus]);
         self.set_clip(self.clip.intersect(all));
         self.open_node(menu, node);
+        if !t.pixel && *chosen < widths.len() {
+            // One place that slides to the chosen tab.
+            let before: f32 = widths[..*chosen].iter().map(|w| w + gap).sum();
+            let from = self.glide(menu, Part::X, before, 160);
+            let w = self.glide(menu, Part::Width, widths[*chosen], 160);
+            let place = Rect::new(x + from, r.y + (r.h - 30.0) / 2.0, w, 30.0);
+            self.paint.round(place, t.radius, None, t.tint);
+        }
         for (i, (name, w)) in names.iter().zip(widths).enumerate() {
             let tab = Rect::new(x, r.y, w, r.h - 1.0);
             let id = self.id("tab", name);
@@ -139,9 +233,24 @@ impl Ui {
                 *chosen = i;
             }
             let on = *chosen == i;
-            let color = if on || self.hover == Some(id) { t.text } else { t.dim };
-            self.paint.text(name, Rect::new(x, 2.0, w, r.h - 8.0), Style { color, ..style });
-            if on {
+            if t.pixel {
+                let color = if on || self.hover == Some(id) { t.text } else { t.dim };
+                self.paint.text(name, Rect::new(x, 2.0, w, r.h - 8.0), Style { color, ..style });
+            } else {
+                let (hover, press) = self.touch(id);
+                let place = Rect::new(x, r.y + (r.h - 30.0) / 2.0, w, 30.0);
+                if !on {
+                    self.paint.wash(place, t.radius, t.text, 0.045 * hover + 0.05 * press);
+                }
+                let color = if on { t.text } else { t.dim.with(t.text, hover) };
+                self.paint.text(name, place, Style { color, ..style });
+                if on && self.shows_focus(menu) {
+                    self.paint.round(place, t.radius, Some(2.0), t.focus);
+                }
+            }
+            if on && !t.pixel {
+                self.edit_node(|n| n.set_active_descendant(id));
+            } else if on {
                 self.paint.fill(Rect::new(x, r.bottom() - 4.0, w, 3.0), t.accent);
                 self.edit_node(|n| n.set_active_descendant(id));
                 self.ring(menu, tab.inset(5.0));
@@ -158,7 +267,7 @@ impl Ui {
         }
     }
 
-    fn window_button(&mut self, name: &str, command: Command, b: Rect) {
+    fn window_button(&mut self, name: &str, command: Command, b: Rect, look: Buttons) {
         let t = self.theme.clone();
         let id = self.id("window button", name);
         self.always_spot(id, b, None, Pointer::Arrow);
@@ -168,21 +277,54 @@ impl Ui {
                 _ => self.commands.push(command),
             }
         }
-        let hover = self.hover == Some(id);
-        let (back, color) = match command {
-            Command::Close if hover => (Color::hex(0xc42b1c), Color::hex(0xffffff)),
-            _ if hover => (t.line, t.soft),
-            _ => (t.panel, t.soft),
-        };
-        self.paint.fill(b, back);
-        let i = Rect::new(b.x + 18.0, ((b.h - 9.0) / 2.0).round(), 10.0, 10.0);
+        let close = command == Command::Close;
+        match look {
+            Buttons::Mac => self.disc(command, b),
+            _ => {
+                let red = close && look == Buttons::Windows;
+                let to = if red { Color::hex(0xc42b1c) } else { t.text };
+                let rest =
+                    if t.pixel { t.soft } else { t.soft.with(t.dim, if self.active { 0.0 } else { 1.0 }) };
+                let hover = self.hover == Some(id);
+                let (hover, press) = if t.pixel { (f32::from(u8::from(hover)), 0.0) } else { self.touch(id) };
+                let strong = if red { hover * (1.0 - 0.15 * press) } else { 0.07 * hover + 0.06 * press };
+                match look {
+                    Buttons::Linux => {
+                        let d = 26.0;
+                        let place = Rect::new(b.x + (b.w - d) / 2.0, b.y + (b.h - d) / 2.0, d, d);
+                        self.paint.wash(place, d / 2.0, to, strong);
+                    }
+                    _ if t.pixel && !close => self.paint.fill(b, t.panel.with(t.line, hover)),
+                    _ => self.paint.wash(b, 0.0, to, strong),
+                }
+                let color = if red { rest.with(Color::hex(0xffffff), hover) } else { rest };
+                self.window_sign(command, b, color);
+            }
+        }
+        let mut node = self.node(Role::Button, name, b);
+        node.add_action(Action::Click);
+        self.add_node(id, node);
+    }
+
+    fn window_sign(&mut self, command: Command, b: Rect, color: Color) {
+        let i = Rect::new(
+            b.x + ((b.w - 10.0) / 2.0).round(),
+            ((b.h - if self.theme.pixel { 9.0 } else { 10.0 }) / 2.0).round(),
+            10.0,
+            10.0,
+        );
         match command {
-            Command::Minimize => self.paint.fill(Rect::new(i.x, i.y + 5.0, 10.0, 1.0), color),
+            Command::Minimize => {
+                // As thick as the others at every scale.
+                let s = self.paint.scale;
+                let y = ((i.y + 5.0) * s).floor() / s;
+                self.paint.fill(Rect::new(i.x, y, 10.0, s.floor().max(1.0) / s), color);
+            }
             Command::Maximize if self.maximized => {
-                self.paint.frame(Rect::new(i.x + 2.0, i.y, 8.0, 8.0), 1.0, color);
-                let front = Rect::new(i.x, i.y + 2.0, 8.0, 8.0);
-                self.paint.fill(front, back);
-                self.paint.frame(front, 1.0, color);
+                self.paint.frame(Rect::new(i.x, i.y + 2.0, 8.0, 8.0), 1.0, color);
+                // The part of the other one that is not behind it.
+                self.paint.fill(Rect::new(i.x + 2.0, i.y, 8.0, 1.0), color);
+                self.paint.fill(Rect::new(i.x + 9.0, i.y, 1.0, 8.0), color);
             }
             Command::Maximize => self.paint.frame(i, 1.0, color),
             _ => {
@@ -190,8 +332,36 @@ impl Ui {
                 self.paint.line(&[(i.right(), i.y), (i.x, i.bottom())], 1.0, color);
             }
         }
-        let mut node = self.node(Role::Button, name, b);
-        node.add_action(Action::Click);
-        self.add_node(id, node);
+    }
+
+    /// A button of a Mac. The sign in it comes when the pointer is near.
+    fn disc(&mut self, command: Command, b: Rect) {
+        let t = &self.theme;
+        let near = self.pointer.is_some_and(|(x, y)| x < 80.0 && y < b.h);
+        let color = match command {
+            _ if !self.active && !near => t.line.with(t.dim, 0.3),
+            Command::Close => Color::hex(0xff5f57),
+            Command::Minimize => Color::hex(0xfebc2e),
+            _ => Color::hex(0x28c840),
+        };
+        let r = Rect::new(b.x + 4.0, ((b.h - 12.0) / 2.0).round(), 12.0, 12.0);
+        self.paint.round(r, 6.0, None, color);
+        self.paint.round(r, 6.0, Some(1.0), color.with(Color::hex(0), 0.12));
+        if !near {
+            return;
+        }
+        let ink = color.with(Color::hex(0), 0.6);
+        let (x, y) = (r.x + 6.0, r.y + 6.0);
+        match command {
+            Command::Close => {
+                self.paint.line(&[(x - 2.2, y - 2.2), (x + 2.2, y + 2.2)], 1.2, ink);
+                self.paint.line(&[(x + 2.2, y - 2.2), (x - 2.2, y + 2.2)], 1.2, ink);
+            }
+            Command::Minimize => self.paint.line(&[(x - 3.0, y), (x + 3.0, y)], 1.2, ink),
+            _ => {
+                self.paint.line(&[(x - 3.0, y), (x + 3.0, y)], 1.2, ink);
+                self.paint.line(&[(x, y - 3.0), (x, y + 3.0)], 1.2, ink);
+            }
+        }
     }
 }

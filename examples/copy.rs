@@ -16,6 +16,7 @@ fn main() -> peechy::Result {
                 job = None;
             }
         } else if ui.primary("Start") {
+            status.clear();
             job = Some(ui.task(|t| {
                 for i in 0..100 {
                     if t.stopped() {

@@ -27,6 +27,9 @@
 //! - What belongs to a widget comes after it: [`Ui::tooltip`] and
 //!   [`Ui::context_menu`].
 //!
+//! The window is light or dark as the system has it. A [`Theme`] changes
+//! colours and sizes: [`Window::themes`] for both, [`Window::theme`] for one.
+//!
 //! Slow work goes in a [`Task`], and [`mod@test`] tests a screen without a window.
 
 #![warn(missing_docs)]
@@ -37,6 +40,7 @@ mod geom;
 mod headless;
 mod input;
 mod layout;
+mod motion;
 mod overlay;
 mod paint;
 mod task;

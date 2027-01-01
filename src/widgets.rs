@@ -1,7 +1,8 @@
-use crate::layout::Gap;
+use crate::layout::{Gap, hash};
+use crate::motion::Part;
 use crate::ui::{FADE, Id, Kind, Pointer};
 use crate::{Align, Color, Event, Image, Painter, Rect, Style, Ui, test::Key};
-use accesskit::{Action, Live, Role, Toggled};
+use accesskit::{Action, Live, NodeId, Role, Toggled};
 use std::borrow::Cow;
 
 /// A line of a [`Ui::list`].
@@ -44,7 +45,11 @@ impl Ui {
     }
 
     pub(crate) fn title_lines(&mut self, text: &str, level: usize) {
-        let style = Style::new(20.0, self.theme.text).weight(800.0);
+        let t = &self.theme;
+        let weight = if t.pixel { 800.0 } else { 600.0 };
+        // In a dialog it is a little smaller.
+        let size = if level > 1 && !t.pixel { t.title_size * 0.77 } else { t.title_size };
+        let style = Style::new(size.round(), t.text).weight(weight);
         self.lines(text, style, Role::Heading);
         if let Some((_, node)) = self.nodes.last_mut() {
             node.set_level(level);
@@ -54,8 +59,12 @@ impl Ui {
     /// The title of a part, above its widgets.
     pub fn heading(&mut self, text: &str) {
         self.begin(Gap::Heading, None);
-        let r = self.take(24.0);
-        let style = Style::new(self.theme.small_size, self.theme.accent).weight(700.0);
+        let t = &self.theme;
+        let (style, h) = match t.pixel {
+            true => (Style::new(t.small_size, t.accent).weight(700.0), 24.0),
+            false => (Style::new(t.text_size, t.text).weight(600.0), 20.0),
+        };
+        let r = self.take(h);
         self.paint.text(text, Rect::new(r.x, r.y, r.w, 20.0), style);
         let id = self.id("heading", text);
         let mut node = self.node(Role::Heading, text, r);
@@ -138,8 +147,10 @@ impl Ui {
             return self.menu_line(text);
         }
         let t = self.theme.clone();
-        let style = Style::new(t.text_size, t.text).weight(700.0).align(Align::Center);
-        let w = self.paint.text_width(text, style).ceil() + 42.0;
+        let style = Style::new(t.text_size, t.text).align(Align::Center);
+        let style = style.weight(if t.pixel { 700.0 } else { 500.0 });
+        let w = self.paint.text_width(text, style).ceil();
+        let w = if t.pixel { w + 42.0 } else { (w + 30.0).max(72.0) };
         self.begin(Gap::Block, Some(w));
         if self.in_row() {
             // Beside a text field, not beside its name.
@@ -151,16 +162,32 @@ impl Ui {
         self.focusable(id, r, if main { Kind::Main } else { Kind::Button });
         self.spot(id, r, Some(id), Pointer::Hand);
         let pressed = self.activated(id);
+        match t.pixel {
+            true => self.pixel_button(id, r, text, style, main, line),
+            false => self.soft_button(id, r, text, style, main, line),
+        }
+        self.ring(id, r);
+        let node = self.widget(Role::Button, text, r, USE);
+        self.add_node(id, node);
+        pressed
+    }
+
+    fn pixel_button(&mut self, id: Id, r: Rect, text: &str, style: Style, main: bool, line: Color) {
+        let t = self.theme.clone();
         let hover = self.hover == Some(id);
+        let press = hover && self.pressed == Some(id) && !self.disabled;
+        let (shadow, s) = t.shadow;
+        if main && !self.disabled {
+            self.paint.fill(Rect::new(r.x + s, r.y + s, r.w, r.h), shadow);
+        }
+        // Pushed onto its shadow.
+        let down = if press { s - 1.0 } else { 0.0 };
+        let r = Rect::new(r.x + down, r.y + down, r.w, r.h);
         let color = if main {
-            let s = t.button_shadow;
-            if s > 0.0 && !self.disabled {
-                self.paint.round(Rect::new(r.x + s, r.y + s, r.w, r.h), t.radius, None, t.shadow);
-            }
-            self.paint.round(r, t.radius, None, if hover { t.accent_hover } else { t.accent });
+            self.paint.fill(r, if hover { t.accent_hover } else { t.accent });
             t.on_accent
         } else {
-            self.paint.round(r, t.radius, Some(1.0), if hover { t.accent_hover } else { line });
+            self.paint.frame(r, 1.0, if hover { t.accent_hover } else { line });
             match hover {
                 true => t.accent_hover,
                 false if line == t.border => t.text,
@@ -168,33 +195,100 @@ impl Ui {
             }
         };
         self.paint.text(text, r.inset(4.0), Style { color, ..style });
-        self.ring(id, r);
-        let node = self.widget(Role::Button, text, r, USE);
-        self.add_node(id, node);
-        pressed
+    }
+
+    fn soft_button(&mut self, id: Id, r: Rect, text: &str, style: Style, main: bool, line: Color) {
+        let t = self.theme.clone();
+        let (hover, press) = self.touch(id);
+        let danger = line == t.danger;
+        // It gets a little smaller under the finger.
+        let r = r.inset((press * self.paint.scale).round() / self.paint.scale);
+        let color = if main {
+            let fill = t.accent.with(t.accent_hover, hover).with(t.accent_pressed, press);
+            self.paint.round(r, t.radius, None, fill);
+            t.on_accent
+        } else {
+            let color = if danger { t.danger } else { t.text };
+            // In the dark it is a little lighter than what is behind it.
+            let rest = if t.is_dark() { self.behind.with(t.text, 0.06) } else { t.card };
+            let fill = rest.with(color, 0.05 * hover + 0.08 * press);
+            self.paint.round(r, t.radius, None, fill);
+            let hair = self.paint.hair();
+            let edge = if danger {
+                t.border.with(t.danger, 0.35 + 0.4 * hover)
+            } else {
+                t.border.with(t.text, 0.3 * hover)
+            };
+            self.paint.round(r, t.radius, Some(hair), edge);
+            color
+        };
+        self.paint.text(text, r.inset(4.0), Style { color, ..style });
     }
 
     /// What a switch and an open row share. `right` is the width of what
-    /// comes at the end of the row.
-    fn setting(&mut self, id: Id, name: &str, note: Option<&str>, right: f32) -> Rect {
+    /// comes at the end of the row. Gives the place for that.
+    fn setting(&mut self, id: Id, name: &str, note: Option<&str>, right: f32) -> (Rect, Rect) {
         let t = self.theme.clone();
-        let r = self.take(t.row_height);
+        let more = if t.pixel || note.is_none() { 0.0 } else { 14.0 };
+        let r = self.take(t.row_height + more);
         self.focusable(id, r, Kind::Other);
         self.spot(id, r, Some(id), Pointer::Hand);
-        let color = if self.hover == Some(id) { t.accent } else { t.text };
-        let w = r.w - right - 14.0;
+        let (inner, line) = match t.pixel {
+            true => (Rect { h: r.h - 1.0, ..r }, 0.0),
+            false => {
+                self.row_back(id, r);
+                (Rect::new(r.x + 14.0, r.y, (r.w - 28.0).max(1.0), r.h), 1.0)
+            }
+        };
+        let color = if t.pixel && self.hover == Some(id) { t.accent } else { t.text };
+        let w = inner.w - right - 14.0;
         let style = Style::new(t.text_size, color);
         if let Some(note) = note {
             let half = (r.h - 14.0) / 2.0;
-            self.paint.text(name, Rect::new(r.x, r.y + 7.0, w, half), style);
+            self.paint.text(name, Rect::new(inner.x, r.y + 7.0 + line, w, half), style);
             let small = Style::new(t.small_size, t.dim);
-            self.paint.text(note, Rect::new(r.x, r.y + 7.0 + half, w, half), small);
+            self.paint.text(note, Rect::new(inner.x, r.y + 7.0 + half - line, w, half), small);
         } else {
-            self.paint.text(name, Rect::new(r.x, r.y, w, r.h - 1.0), style);
+            self.paint.text(name, Rect { w, ..inner }, style);
         }
-        self.paint.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0), t.line);
-        self.ring(id, r.inset(3.0));
-        r
+        if t.pixel {
+            self.paint.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0), t.line);
+            self.ring(id, r.inset(3.0));
+        } else {
+            self.ring(id, r.inset(8.0));
+        }
+        (r, inner)
+    }
+
+    /// The box of a row. It is drawn as if it is the last one. The next row
+    /// makes the corners of this one straight.
+    fn row_back(&mut self, id: Id, r: Rect) {
+        let t = self.theme.clone();
+        let (hover, press) = self.touch(id);
+        let fill = t.card.with(t.text, 0.035 * hover + 0.05 * press);
+        let (hair, radius) = (self.paint.hair(), t.large_radius);
+        let clip = self.clip;
+        let above = self.row.filter(|(a, _)| a.x == r.x && a.w == r.w);
+        let all = match above {
+            // Its round top is out of view.
+            Some(_) => Rect { y: r.y - 3.0 * radius, h: r.h + 3.0 * radius, ..r },
+            None => r,
+        };
+        if let Some((a, color)) = above {
+            self.paint.some_corners(a.inset(hair), radius - hair, color, false);
+            for x in [a.x, a.right() - hair] {
+                self.paint.fill(Rect::new(x, a.bottom() - radius, hair, radius), t.line);
+            }
+            self.paint.fill(Rect::new(a.x + hair, a.bottom() - hair, a.w - 2.0 * hair, hair), color);
+        }
+        self.paint.set_clip(clip.intersect(r));
+        self.paint.round(all, radius, None, fill);
+        self.paint.round(all, radius, Some(hair), t.line);
+        if above.is_some() {
+            self.paint.fill(Rect { h: hair, ..r }, t.line);
+        }
+        self.paint.set_clip(clip);
+        self.row = Some((r, fill));
     }
 
     /// A switch that changes `on` itself. True when it was just changed.
@@ -205,13 +299,16 @@ impl Ui {
         let id = self.id("switch", name);
         let changed = self.activated(id);
         *on ^= changed;
-        let r = self.setting(id, name, note.as_deref(), 44.0);
-        let color = if *on { t.accent } else { t.off };
-        let s = Rect::new(r.right() - 44.0, r.y + ((r.h - 25.0) / 2.0).round(), 44.0, 24.0);
-        let round = (t.radius * 2.0).min(12.0);
-        self.paint.round(s, round, Some(2.0), color);
-        let x = if *on { s.right() - 19.0 } else { s.x + 5.0 };
-        self.paint.round(Rect::new(x, s.y + 5.0, 14.0, 14.0), round.min(7.0), None, color);
+        let (r, inner) = self.setting(id, name, note.as_deref(), 44.0);
+        if t.pixel {
+            let color = if *on { t.accent } else { t.off };
+            let s = Rect::new(r.right() - 44.0, r.y + ((r.h - 25.0) / 2.0).round(), 44.0, 24.0);
+            self.paint.frame(s, 2.0, color);
+            let x = if *on { s.right() - 19.0 } else { s.x + 5.0 };
+            self.paint.fill(Rect::new(x, s.y + 5.0, 14.0, 14.0), color);
+        } else {
+            self.soft_switch(id, inner, *on);
+        }
 
         let mut node = self.widget(Role::Switch, name, r, USE);
         node.set_toggled(if *on { Toggled::True } else { Toggled::False });
@@ -222,6 +319,22 @@ impl Ui {
         changed
     }
 
+    fn soft_switch(&mut self, id: Id, inner: Rect, on: bool) {
+        let t = self.theme.clone();
+        let (hover, press) = self.touch(id);
+        let v = self.glide(id, Part::On, if on { 1.0 } else { 0.0 }, 140);
+        let r = Rect::new(inner.right() - 38.0, inner.y + ((inner.h - 22.0) / 2.0).round(), 38.0, 22.0);
+        let off = t.off.with(t.text, 0.15 * hover);
+        let track = off.with(t.accent.with(t.accent_hover, hover), v);
+        self.paint.round(r, 11.0, None, track);
+        // Held or on its way, the knob gets longer, as something soft does.
+        let way = 1.0 - (2.0 * v - 1.0).powi(2);
+        let w = 16.0 + (4.0 * way).max(3.0 * press);
+        let x = r.x + 3.0 + (r.w - 6.0 - w) * v;
+        let knob = if t.is_dark() { t.back } else { t.card };
+        self.paint.round(Rect::new(x, r.y + 3.0, w, 16.0), 8.0, None, knob.with(t.on_accent, v));
+    }
+
     /// A row that opens something, with what is chosen now. True when it was
     /// just pressed.
     pub fn open_row(&mut self, name: &str, value: &str) -> bool {
@@ -230,13 +343,17 @@ impl Ui {
         let t = self.theme.clone();
         let id = self.id("open row", name);
         let pressed = self.activated(id);
-        let style = Style::new(t.text_size, t.accent).align(Align::Right);
+        let color = if t.pixel { t.accent } else { t.dim };
+        let style = Style::new(t.text_size, color).align(Align::Right);
         let w = (self.paint.text_width(value, style) + 1.0).min(self.area.w / 2.0);
-        let r = self.setting(id, name, note.as_deref(), w + 26.0);
-        self.paint.text(value, Rect::new(r.right() - 26.0 - w, r.y, w, r.h - 1.0), style);
-        let color = if self.hover == Some(id) { t.accent } else { t.dim };
-        let (x, y) = (r.right() - 7.0, r.y + (r.h - 1.0) / 2.0);
-        self.paint.line(&[(x, y - 4.0), (x + 4.0, y), (x, y + 4.0)], 1.8, color);
+        let sign = if t.pixel { 26.0 } else { 18.0 };
+        let (r, inner) = self.setting(id, name, note.as_deref(), w + sign);
+        self.paint.text(value, Rect { x: inner.right() - sign - w, w, ..inner }, style);
+        let color = if t.pixel && self.hover == Some(id) { t.accent } else { t.dim };
+        let y = inner.y + inner.h / 2.0;
+        let (x, size, wide) =
+            if t.pixel { (r.right() - 7.0, 4.0, 1.8) } else { (inner.right() - 5.0, 4.0, 1.5) };
+        self.paint.line(&[(x, y - size), (x + size, y), (x, y + size)], wide, color);
 
         let mut node = self.widget(Role::Button, name, r, USE);
         node.set_description(match note {
@@ -295,7 +412,21 @@ impl Ui {
         } else {
             node.add_action(Action::Focus);
         }
-        let outside = self.begin_region(id, view, FADE);
+        // In a side it is a menu of the window, without a box.
+        let (plain, boxed) = (self.in_side, !self.in_side && !t.pixel);
+        let behind = self.behind;
+        if boxed {
+            self.behind = t.card;
+            self.paint.round(view, t.large_radius, None, t.card);
+        }
+        let hair = self.paint.hair();
+        // In a side there is room for the scroll bar beside the lines.
+        let room = if plain { self.theme.padding / 2.0 - 1.0 } else { 0.0 };
+        let clip = self.clip;
+        if plain {
+            self.set_clip(Rect { w: clip.w + room, ..clip });
+        }
+        let outside = self.begin_region(id, Rect { w: view.w + room, ..view }, FADE);
         self.open_node(id, node);
         // Only what is in view, so a long list costs the same as a short one.
         let y = self.scroll_of(id).min((content - h).max(0.0));
@@ -304,7 +435,10 @@ impl Ui {
         let hidden = chosen.filter(|c| *c < len && !(first..end).contains(c));
         let lines: Vec<_> = (first..end).chain(hidden).map(|i| (i, item(i))).collect();
         // With a picture in one line, all texts begin at the same place.
-        let picture = if lines.iter().any(|l| l.1.image.is_some()) { line - 12.0 } else { 0.0 };
+        let picture = match lines.iter().any(|l| l.1.image.is_some()) {
+            true => line - if t.pixel { 12.0 } else { 8.0 },
+            false => 0.0,
+        };
         for (i, item) in &lines {
             let i = *i;
             let r = Rect::new(view.x, view.y + line * i as f32 - y, view.w, line);
@@ -316,25 +450,45 @@ impl Ui {
                 *chosen = Some(i);
             }
             let on = *chosen == Some(i);
-            if on || self.hover == Some(row) {
-                self.paint.fill(r, t.hover);
-            }
-            if i > 0 {
-                self.paint.fill(Rect::new(r.x, r.y, r.w, 1.0), t.line);
-            }
-            if on {
-                self.paint.fill(Rect::new(r.x, r.y, 3.0, r.h), t.accent);
+            if t.pixel {
+                if on || self.hover == Some(row) {
+                    self.paint.fill(r, t.tint);
+                }
+                if i > 0 {
+                    self.paint.fill(Rect { h: 1.0, ..r }, t.line);
+                }
+                if on {
+                    self.paint.fill(Rect { w: 3.0, ..r }, t.accent);
+                }
+            } else {
+                self.soft_line(row, r, on, plain);
+                if boxed && i > 0 {
+                    self.paint.fill(Rect { h: hair, ..r }, t.line);
+                }
+                // The keys are for this line.
+                if on && self.shows_focus(id) {
+                    let radius = if plain { t.radius } else { t.small_radius };
+                    let inset = if plain { 0.0 } else { 3.0 };
+                    self.paint.round(r.inset(inset), radius, Some(2.0), t.focus);
+                }
             }
             let mut inner = Rect::new(r.x + 14.0, r.y, (r.w - 32.0).max(0.0), r.h);
             if picture > 0.0 {
                 if let Some(image) = item.image {
-                    let place = Rect::new(inner.x, r.y + 6.5, picture, picture);
-                    self.paint.image(image, image.fit(place));
+                    let place = Rect::new(inner.x, r.y + (line - picture + 1.0) / 2.0, picture, picture);
+                    let place = image.fit(place);
+                    self.paint.image(image, place);
+                    if !t.pixel && image.is_photo() {
+                        let (hover, press) = self.touch(row);
+                        let color = self.behind.with(t.text, 0.035 * hover + 0.05 * press);
+                        let chosen = self.glide(row, Part::On, if on { 1.0 } else { 0.0 }, 100);
+                        self.paint.corners(place, t.small_radius, color.with(t.tint, chosen));
+                    }
                 }
                 inner.x += picture + 12.0;
                 inner.w = (inner.w - picture - 12.0).max(0.0);
             }
-            let small = Style::new(t.small_size, t.dim).align(Align::Right);
+            let small = Style::new(t.small_size, t.dim).align(Align::Right).tabular();
             let w = self.paint.text_width(&item.detail, small).ceil();
             self.paint.text(&item.detail, inner, small);
             let place = Rect { w: inner.w - w - 14.0, ..inner };
@@ -352,12 +506,40 @@ impl Ui {
                 self.edit_node(|n| n.set_active_descendant(row));
             }
         }
+        if boxed && content < h {
+            self.paint.fill(Rect::new(view.x, view.y + content, view.w, hair), t.line);
+        }
         self.end_region(outside, content);
         self.close_node();
-        self.paint.corners(view, t.radius, self.behind);
-        self.paint.round(view, t.radius, Some(1.0), t.line);
-        self.ring(id, view);
+        self.set_clip(clip);
+        self.behind = behind;
+        if boxed {
+            self.paint.corners(view, t.large_radius, behind);
+            self.paint.round(view, t.large_radius, Some(hair), t.line);
+        }
+        if t.pixel {
+            self.paint.frame(view, 1.0, t.line);
+        }
+        if t.pixel || chosen.is_none() {
+            self.ring(id, view);
+        }
         *chosen != before
+    }
+
+    /// The colour of a line in a list, and the sign of the chosen one.
+    fn soft_line(&mut self, id: Id, r: Rect, on: bool, plain: bool) {
+        let t = self.theme.clone();
+        let (hover, press) = self.touch(id);
+        let v = self.glide(id, Part::On, if on { 1.0 } else { 0.0 }, 100);
+        let fill = self.behind.with(t.text, 0.035 * hover + 0.05 * press).with(t.tint, v);
+        if fill != self.behind {
+            self.paint.round(r, if plain { t.radius } else { 0.0 }, None, fill);
+        }
+        let h = 16.0 * v;
+        if h > 0.5 {
+            let bar = Rect::new(r.x + 5.0, r.y + (r.h - h) / 2.0, 3.0, h);
+            self.paint.round(bar, 1.5, None, t.accent);
+        }
     }
 
     /// A picture, as wide as there is room and never larger than it is.
@@ -371,6 +553,9 @@ impl Ui {
         let k = k.min(self.area.w / w);
         let r = Rect { w: w * k, ..self.take(h * k) };
         self.paint.image(image, r);
+        if image.is_photo() {
+            self.paint.corners(r, self.theme.radius, self.behind);
+        }
         self.picture_node(name, r);
     }
 
@@ -398,12 +583,25 @@ impl Ui {
         }
     }
 
-    /// A bar that shows how far something is. `value` goes from 0 to 1.
+    /// A bar that shows how far something is, with its name and the percent
+    /// above it. `value` goes from 0 to 1.
     pub fn progress(&mut self, name: &str, value: f32) {
         let t = self.theme.clone();
-        self.progress_with(name, value, 12.0, |p, r| {
-            p.round(r, t.radius, None, t.empty);
-            p.round(Rect { w: r.w * value.clamp(0.0, 1.0), ..r }, t.radius, None, t.accent);
+        let value = value.clamp(0.0, 1.0);
+        let bar = if t.pixel { 12.0 } else { 6.0 };
+        let id = NodeId(hash(("progress", name, self.scope)));
+        let shown = self.glide(id, Part::X, value, 220);
+        self.progress_with(name, value, 26.0 + bar, |p, r| {
+            let words = Rect { h: 20.0, ..r };
+            let number = Style::new(t.small_size, t.dim).align(Align::Right).tabular();
+            p.text(&format!("{}%", (value * 100.0).round()), words, number);
+            p.text(name, Rect { w: r.w - 50.0, ..words }, Style::new(t.text_size, t.text));
+            let r = Rect::new(r.x, r.y + 26.0, r.w, bar);
+            let radius = t.radius.min(bar / 2.0);
+            p.round(r, radius, None, t.empty);
+            // Never shorter than its round ends.
+            let w = if shown > 0.0 { (r.w * shown).max(2.0 * radius) } else { 0.0 };
+            p.round(Rect { w, ..r }, radius, None, t.accent);
         });
     }
 

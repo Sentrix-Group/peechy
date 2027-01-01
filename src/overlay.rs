@@ -2,6 +2,8 @@
 //! tooltips. The last two belong to the widget that was added last.
 
 use crate::layout::Gap;
+use crate::motion::Part;
+use crate::paint::Over;
 use crate::ui::{FADE, Id, Kind, Pointer};
 use crate::{Event, Rect, Style, Ui, test::Key};
 use accesskit::{Action, HasPopup, Node, NodeId, Role};
@@ -109,12 +111,13 @@ impl Ui {
         let r = Rect::new(((room.w - w) / 2.0).round(), top + ((room.h - h) / 2.0).round(), w, h);
 
         let outside = (self.inside.replace(id), self.behind, self.disabled, self.flow.take(), self.prev);
+        let row = self.row.take();
         let (clip, region) = (self.clip, self.region.take());
         self.disabled = false;
         self.set_clip(window);
         let layer = self.paint.begin_layer();
-        self.paint.round(r, t.radius, None, t.panel);
-        self.behind = t.panel;
+        self.paint.fill(r, t.float);
+        self.behind = t.float;
 
         let mut node = self.node(Role::Dialog, title, r);
         node.set_modal();
@@ -135,17 +138,36 @@ impl Ui {
         }
         self.end_region(area, content);
         self.close_node();
-        self.paint.round(r, t.radius, Some(1.0), t.border);
-        self.paint.end_layer(layer, r, t.radius, room, t.shade);
+        self.paint.set_clip(window);
+        let hair = if t.pixel { 1.0 } else { self.paint.hair() };
+        let (edge, room) = if t.pixel { (t.border, room) } else { (self.edge_line(), window) };
+        self.paint.round(r, t.large_radius, Some(hair), edge);
+        let open = self.glide_from(id, Part::Open, 0.0, 1.0, 140);
+        let look = Over {
+            r,
+            radius: t.large_radius,
+            room,
+            shade: t.shade,
+            shadow: if t.pixel { 0.0 } else { 1.0 },
+            open,
+        };
+        self.paint.end_layer(layer, look);
 
         let escape = self.live() && matches!(self.event, Some(Event::Key { key: Key::Escape, .. }));
         if escape {
             self.event = None;
         }
         (self.inside, self.behind, self.disabled, self.flow, self.prev) = outside;
+        self.row = row;
         self.region = region;
         self.set_clip(clip);
         escape
+    }
+
+    /// The fine border of what floats.
+    fn edge_line(&self) -> crate::Color {
+        let t = &self.theme;
+        t.line.with(t.text, if t.is_dark() { 0.1 } else { 0.06 })
     }
 
     /// A dialog with a question and two buttons. Gives true for `yes`, and
@@ -283,10 +305,12 @@ impl Ui {
     ) -> Vec<(String, bool)> {
         self.lines = Some(Lines { items: Vec::new(), chosen });
         let before = (self.area, self.flow.take(), self.prev, self.paint.on);
+        let row = self.row.take();
         let count = (self.nodes.len(), self.spots.len(), self.order.len());
         self.paint.on = false;
         body(self);
         (self.area, self.flow, self.prev, self.paint.on) = before;
+        self.row = row;
         self.nodes.truncate(count.0);
         self.spots.truncate(count.1);
         self.order.truncate(count.2);
@@ -337,7 +361,7 @@ impl Ui {
         self.flow = None;
         self.set_clip(self.window());
         self.paint.flatten();
-        self.behind = self.theme.panel;
+        self.behind = self.theme.float;
         // A dialog that opened later takes its place.
         if let Some(m) = self.menu.take_if(|m| m.used && self.dialogs.last() == Some(&m.id)) {
             self.inside = Some(m.id);
@@ -351,23 +375,27 @@ impl Ui {
     fn draw_menu(&mut self, mut m: Menu) {
         let t = self.theme.clone();
         let style = Style::new(t.text_size, t.text);
-        let line = t.list_row_height - 8.0;
+        let line = t.list_row_height - if t.pixel { 8.0 } else { 6.0 };
         // The round corners stay free.
-        let pad = 6.0;
+        let pad = if t.pixel { 6.0 } else { 5.0 };
         let content = line * m.items.len() as f32 + 2.0 * pad;
         let widest = m.items.iter().map(|i| self.paint.text_width(&i.0, style).ceil()).fold(108.0, f32::max);
 
         let window = self.window();
         let top = self.title.map_or(0.0, |r| r.bottom()).min(window.h);
-        let (w, h) = ((widest + 32.0).min(window.w), content.min(window.h - top));
+        // Free of the edges, where a window can have a border of its own.
+        let free = 8f32.min(window.w / 8.0).min((window.h - top) / 8.0);
+        let (right, bottom) = (window.w - free, window.h - free);
+        let (w, h) = ((widest + 34.0).min(right - free), content.min(bottom - top));
         // To the other side of the pointer when there is no room.
         let fit = |at: f32, size: f32, from: f32, to: f32| {
             let start = if at + size > to && at - size >= from { at - size } else { at };
             start.min(to - size).max(from).round()
         };
-        let r = Rect::new(fit(m.at.0, w, 0.0, window.w), fit(m.at.1, h, top, window.h), w, h);
+        let r = Rect::new(fit(m.at.0, w, free, right), fit(m.at.1, h, top, bottom), w, h);
         m.rect = r;
-        self.paint.round(r, t.radius, None, t.panel);
+        let layer = self.paint.begin_layer();
+        self.paint.fill(r, t.float);
 
         self.focusable(m.id, r, Kind::Other);
         let mut node = self.node(Role::Menu, &m.name, r);
@@ -383,13 +411,18 @@ impl Ui {
             self.spot(id, row, None, if *enabled { Pointer::Hand } else { Pointer::Arrow });
             let on = m.active == Some(i);
             if on {
-                self.paint.fill(row.inset(1.0), t.hover);
-                self.paint.fill(Rect::new(row.x + 1.0, row.y + 1.0, 3.0, line - 2.0), t.accent);
+                if t.pixel {
+                    self.paint.fill(row.inset(1.0), t.tint);
+                    self.paint.fill(Rect::new(row.x + 1.0, row.y + 1.0, 3.0, line - 2.0), t.accent);
+                } else {
+                    let row = Rect::new(row.x + pad, row.y, row.w - 2.0 * pad, row.h);
+                    self.paint.round(row, t.large_radius - pad, None, t.tint);
+                }
                 if std::mem::take(&mut m.follow) {
                     self.show = self.region.map(|region| (row, region));
                 }
             }
-            let color = if on { t.accent } else { t.text };
+            let color = if on && t.pixel { t.accent } else { t.text };
             let place = Rect::new(row.x + 16.0, row.y, (row.w - 32.0).max(0.0), row.h);
             self.paint.text(text, place, Style { color, ..style });
             self.disabled = !enabled;
@@ -402,7 +435,11 @@ impl Ui {
         m.follow = false;
         self.end_region(outside, content);
         self.close_node();
-        self.paint.round(r, t.radius, Some(1.0), t.border);
+        let hair = if t.pixel { 1.0 } else { self.paint.hair() };
+        let edge = if t.pixel { t.border } else { self.edge_line() };
+        self.paint.round(r, t.large_radius, Some(hair), edge);
+        let open = self.glide_from(m.id, Part::Open, 0.0, 1.0, 110);
+        self.float(layer, r, t.large_radius, 0.75, open);
         self.menu = Some(m);
     }
 
@@ -433,10 +470,25 @@ impl Ui {
         let (w, h) = ((text.width() / s).ceil() + 20.0, text.height() / s + 14.0);
         let below = new.place.bottom() + 8.0;
         let y = if below + h > window.h { new.place.y - 8.0 - h } else { below };
-        let x = new.place.x.min(window.w - w - 4.0).max(4.0);
+        let x = new.place.x.min(window.w - w - 8.0).max(8.0);
         let r = Rect::new(x.round(), y.max(0.0).round(), w, h);
-        self.paint.round(r, t.radius, None, t.panel);
-        self.paint.round(r, t.radius, Some(1.0), t.off);
+        let layer = self.paint.begin_layer();
+        self.paint.fill(r, t.float);
+        let hair = if t.pixel { 1.0 } else { self.paint.hair() };
+        let edge = if t.pixel { t.off } else { self.edge_line() };
+        self.paint.round(r, t.radius, Some(hair), edge);
         self.paint.layout(&text, &new.text, (r.x + 10.0) * s, (r.y + 7.0) * s, t.text);
+        let open = self.glide_from(NodeId(new.id.0 ^ (1 << 60)), Part::Open, 0.0, 1.0, 110);
+        self.float(layer, r, t.radius, 0.45, open);
+    }
+
+    /// Puts what was just drawn over the rest, with its shadow.
+    fn float(&mut self, layer: usize, r: Rect, radius: f32, far: f32, open: f32) {
+        self.set_clip(self.window());
+        let none = Rect::default();
+        let shadow = if self.theme.pixel { 0.0 } else { far };
+        let look = Over { r, radius, room: none, shade: 0.0, shadow, open };
+        self.paint.end_layer(layer, look);
+        self.paint.flatten();
     }
 }

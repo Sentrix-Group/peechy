@@ -4,7 +4,7 @@ UI native Rust yang sederhana untuk aplikasi desktop. Tanpa web view.
 
 Dibaca "pi-ci". [English](README.md)
 
-![Contoh dengan tema piksel](docs/demo.png)
+![Galeri dengan tampilan terang](docs/light.png)
 
 Ini versi awal. Belum ada di crates.io, dan API-nya masih berubah.
 
@@ -12,7 +12,8 @@ Ini versi awal. Belum ada di crates.io, dan API-nya masih berubah.
 - Ada tombol, sakelar, daftar, menu, dialog, kolom teks, gambar, bilah progres,
   dan baris judul sendiri.
 - Bisa dipakai dengan keyboard, dan isi jendelanya bisa dibaca pembaca layar.
-- Warna, ukuran, dan huruf diatur lewat tema. [Contoh yang sama dengan tema lain](docs/plain.png).
+- Terang atau [gelap](docs/dark.png) mengikuti sistem, dengan satu [warna utama](docs/accents.png)
+  yang bisa diganti. Ada juga [tema piksel](docs/demo.png).
 - Tampilan bisa dites tanpa membuka jendela.
 
 Jendelanya dibuka oleh winit, hurufnya disusun parley, dan pembaca layar
@@ -22,11 +23,13 @@ dihubungkan lewat accesskit.
 
 ```
 cargo run --release --example hello
+cargo run --release --example gallery
 cargo run --release --example demo
 cargo run --release --example demo -- --plain
 ```
 
-Contohnya meniru halaman pengaturan srsendd. Tidak ada yang benar-benar dikirim.
+Galeri berisi semua komponen. Demo meniru halaman pengaturan srsendd, dengan tema
+piksel atau tampilan biasa (`--plain`). Tidak ada yang benar-benar dikirim.
 
 ## Contoh kode
 
