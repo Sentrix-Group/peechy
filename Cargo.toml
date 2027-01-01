@@ -9,21 +9,22 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Sentrix-Group/peechy"
 publish = false
 
+[features]
+default = ["dbus"]
+# Only for Linux: screen readers, and the look of the system. Both talk over
+# D-Bus, so leaving out one of them saves next to nothing.
+dbus = ["accesskit_winit/accesskit_unix", "accesskit_winit/async-io", "dep:mundy"]
+# Ui::copy_image and Ui::paste_image, for which arboard needs the crate image.
+clipboard-images = ["arboard/image-data"]
+
 [dependencies]
 accesskit = "0.25"
-accesskit_winit = "0.34"
-# With pictures, for which it needs the crate image.
-arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
+arboard = { version = "3.7", default-features = false }
 parley = "0.14"
-skrifa = "0.49"
+# The one that shares read-fonts with parley.
+skrifa = "0.50"
 tiny-skia = "0.12"
-
-# Light or dark and less motion, as the system wants it. winit does not know
-# this on Linux, and finding it out on Windows and a Mac needs unsafe code.
-[dependencies.mundy]
-version = "0.2"
-default-features = false
-features = ["async-io", "callback", "color-scheme", "reduced-motion"]
 
 # No KMS, that is for drawing without a window system.
 [dependencies.softbuffer]
@@ -37,9 +38,18 @@ version = "0.30"
 default-features = false
 features = ["rwh_06", "x11", "wayland", "wayland-dlopen"]
 
-# Only to load fontconfig at run time instead of linking to it.
 [target.'cfg(target_os = "linux")'.dependencies]
+# Only to load fontconfig at run time instead of linking to it.
 fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
+# Light or dark and less motion, which winit does not know on Linux.
+mundy = { version = "0.2", default-features = false, features = ["async-io", "callback", "color-scheme", "reduced-motion"], optional = true }
+
+# Less motion. Both are there already for winit, parley or accesskit.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = ["UI_ViewManagement"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSWorkspace"] }
 
 [dev-dependencies]
 # Reads the tree the way a screen reader would, for the tests.

@@ -20,7 +20,8 @@ Nothing is released yet. Take peechy from git, and expect that names still chang
   text area a million.
 - A window with its own title bar that remembers its place, can hide for the tray, and
   shows its icon in the task bar of Windows and X11.
-- Text, pictures and files on the clipboard, and files dropped on the window.
+- Text and files on the clipboard, pictures with the feature `clipboard-images`, and files
+  dropped on the window.
 - Work in a thread, with progress and a way to stop it.
 - Tests of a screen without a window.
 - A guide in English and Indonesian.
@@ -31,6 +32,9 @@ Nothing is released yet. Take peechy from git, and expect that names still chang
 - What an app adds with `context_menu` to a text field comes below Cut, Copy and Paste.
 - On a Mac the system draws the frame: round corners, a shadow and the real buttons. The
   pixel theme keeps its own.
+- Fewer crates of others: 201 on Linux, 101 on Windows and 104 on a Mac. `copy_image` and
+  `paste_image` now need the feature `clipboard-images`, and `dbus` can be turned off.
+- Of `Window::theme` and `Window::themes` the last one counts.
 - A short message does not cover the widget with the focus.
 - `text_with_links` finds at most 1000 links, of up to 4096 bytes each.
 

@@ -17,6 +17,16 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Known holes, licences, and how many crates of others there are.
+  crates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - run: .github/crates.sh
+
   test:
     strategy:
       fail-fast: false
@@ -30,8 +40,9 @@ jobs:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup component add rustfmt clippy
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --all-features
+      - run: cargo clippy --locked --no-default-features -- -D warnings
       - run: cargo build --locked --release --example demo --example gallery
 
       # A real window, with real clicks and keys.

@@ -37,7 +37,7 @@ impl Image {
     }
 
     /// Four bytes for each pixel: red, green, blue and alpha. To save or send
-    /// a picture that came from [`Ui::paste_image`](crate::Ui::paste_image).
+    /// a picture that came from `Ui::paste_image`.
     pub fn to_rgba(&self) -> Vec<u8> {
         let bytes = |p: &PremultipliedColorU8| {
             let c = p.demultiply();

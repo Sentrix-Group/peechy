@@ -1,6 +1,7 @@
 //! The real window: winit for the window, softbuffer for the pixels.
 
 use crate::clipboard::Clipboard;
+use crate::system::{self, Look};
 use crate::ui::{Command, Edge, Pointer, STEP};
 use crate::{
     Event, Image, Place, Theme, Ui, Waker, Words,
@@ -36,23 +37,6 @@ impl From<accesskit_winit::Event> for Outside {
         Self::Access(e)
     }
 }
-
-/// What the system says about its look.
-#[derive(Clone, Copy, Default)]
-struct Look {
-    dark: bool,
-    still: bool,
-}
-
-impl From<mundy::Preferences> for Look {
-    fn from(p: mundy::Preferences) -> Self {
-        Self { dark: p.color_scheme.is_dark(), still: p.reduced_motion.is_reduce() }
-    }
-}
-
-/// How long to wait for the system to say it, before the window opens.
-/// Without an answer the window is light, and changes when one comes.
-const ANSWER: Duration = Duration::from_millis(150);
 
 /// What [`run`] gives, so that `main` can return it.
 pub type Result = std::result::Result<(), Error>;
@@ -170,7 +154,7 @@ impl Window {
     }
 
     /// Other themes for a light and for a dark system, for example with a
-    /// colour of your own:
+    /// colour of your own. Of this and [`Window::theme`] the last one counts.
     ///
     /// ```
     /// use peechy::{Color, Theme, Window};
@@ -178,7 +162,7 @@ impl Window {
     /// Window::new("Leaf").themes(Theme::light().accent(green), Theme::dark().accent(green));
     /// ```
     pub fn themes(self, light: Theme, dark: Theme) -> Self {
-        Self { themes: Box::new((light, dark)), ..self }
+        Self { themes: Box::new((light, dark)), theme: None, ..self }
     }
 
     /// A small picture before the name in the title bar, and for the task bar
@@ -217,13 +201,8 @@ fn open(window: Window, screen: impl FnMut(&mut Ui)) -> Result {
     let proxy = events.create_proxy();
     // Fails after the window closed. Then there is nothing to wake.
     let waker = Waker::new(move || _ = proxy.send_event(Outside::Wake));
-    let asked = mundy::Interest::ColorScheme | mundy::Interest::ReducedMotion;
-    let look = mundy::Preferences::once_blocking(asked, ANSWER).map(Look::from).unwrap_or_default();
     let tell = events.create_proxy();
-    // Stops when it is dropped.
-    let _changes = mundy::Preferences::subscribe(asked, move |p| {
-        _ = tell.send_event(Outside::Look(p.into()));
-    });
+    let (look, _changes) = system::watch(move |look| _ = tell.send_event(Outside::Look(look)));
     let mut app = App {
         name: window.name.clone(),
         place: window.place,
@@ -285,6 +264,7 @@ impl<F: FnMut(&mut Ui)> App<F> {
         let old = self.place.unwrap_or(Place { w, h, at: None, maximized: false });
         // Only Windows puts a large window half outside of the screen.
         let (place, _) = fit(old, (min_w, min_h), first, &screens(events), cfg!(windows));
+        self.look(system::look(events, None));
         let icon = self.ui.icon.as_ref().and_then(crate::Image::square);
         let icon = icon.and_then(|(n, data)| winit::window::Icon::from_rgba(data, n, n).ok());
         self.ui.native = native(self.ui.theme());
@@ -329,6 +309,14 @@ impl<F: FnMut(&mut Ui)> App<F> {
         }
         self.commands(events);
         Ok(())
+    }
+
+    fn look(&mut self, look: Option<Look>) {
+        let Some(look) = look.filter(|l| (l.dark, l.still) != (self.ui.dark, self.ui.still)) else { return };
+        (self.ui.dark, self.ui.still) = (look.dark, look.still);
+        if let Some(o) = &self.open {
+            o.window.request_redraw();
+        }
     }
 
     /// Shows a window that is hidden and has its picture.
@@ -635,13 +623,7 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Outside) {
         if let Outside::Look(look) = event {
-            if (look.dark, look.still) != (self.ui.dark, self.ui.still) {
-                (self.ui.dark, self.ui.still) = (look.dark, look.still);
-                if let Some(o) = &self.open {
-                    o.window.request_redraw();
-                }
-            }
-            return;
+            return self.look(Some(look));
         }
         let Outside::Access(event) = event else {
             // Not at once when the last picture is very new.
@@ -695,7 +677,12 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
                 self.ui.moved(Some((p.x, p.y)), None);
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => o.window.request_redraw(),
-            WindowEvent::Focused(active) => self.event(events, Event::Active(active)),
+            WindowEvent::ThemeChanged(new) => self.look(system::look(events, Some(new))),
+            WindowEvent::Focused(active) => {
+                // Less motion can have changed in another window.
+                self.look(system::look(events, None));
+                self.event(events, Event::Active(active));
+            }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(scale);

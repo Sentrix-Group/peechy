@@ -498,14 +498,16 @@ impl Ui {
         self.clipboard.get()
     }
 
-    /// Puts a picture on the clipboard.
+    /// Puts a picture on the clipboard. Needs the feature `clipboard-images`.
+    #[cfg(feature = "clipboard-images")]
     pub fn copy_image(&mut self, image: &Image) {
         let (w, h) = image.size();
         self.clipboard.set_image(w, h, image.to_rgba());
     }
 
-    /// The picture on the clipboard. None when there is none. In a text field
-    /// Ctrl+V is for text, and without text it comes here:
+    /// The picture on the clipboard. None when there is none. Needs the feature
+    /// `clipboard-images`. In a text field Ctrl+V is for text, and without text
+    /// it comes here:
     ///
     /// ```no_run
     /// # let mut photo = None;
@@ -515,6 +517,7 @@ impl Ui {
     /// }
     /// # }).unwrap();
     /// ```
+    #[cfg(feature = "clipboard-images")]
     pub fn paste_image(&mut self) -> Option<Image> {
         self.clipboard.image()
     }
@@ -847,11 +850,7 @@ impl Ui {
                 self.pressed = spot.map(|s| s.0);
                 match spot {
                     None if self.in_title() => {
-                        match *clicks < 2 {
-                            true => self.commands.push(Command::Drag),
-                            false if self.native => {}
-                            false => self.commands.push(Command::Maximize),
-                        }
+                        self.commands.push(if *clicks < 2 { Command::Drag } else { Command::Maximize });
                         return false;
                     }
                     // The buttons of the window leave the focus alone.

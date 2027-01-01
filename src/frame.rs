@@ -5,9 +5,9 @@ use crate::ui::{Command, Kind, Pointer};
 use crate::{Align, Color, Rect, Style, Ui};
 use accesskit::{Action, Role};
 
-/// How high the system makes the title bar of a Mac. Its buttons are in the
-/// middle of that.
-const MAC_TITLE: f32 = 28.0;
+/// How high macOS 26 makes its title bar, with the buttons in the middle of
+/// that. Before it was 28.
+const MAC_TITLE: f32 = 32.0;
 /// Below this width the title bar uses less space.
 const NARROW: f32 = 640.0;
 

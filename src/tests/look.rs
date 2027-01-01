@@ -84,6 +84,14 @@ fn lamp(on: &mut bool, ui: &mut Ui) {
     ui.primary("Press");
 }
 
+#[test]
+fn the_last_theme_of_the_window_counts() {
+    let pixel = |w: Window| Headless::new(w, 1.0).ui.theme().pixel;
+    let window = || Window::new("App").theme(Theme::pixel());
+    assert!(pixel(window()));
+    assert!(!pixel(window().themes(Theme::light(), Theme::dark())));
+}
+
 fn moving(theme: Theme) -> Test<bool> {
     let mut t = Test::themed(300.0, 200.0, theme, false, lamp);
     t.ui.ui.still = false;
@@ -303,7 +311,7 @@ fn the_buttons_of_the_window_are_where_the_system_has_them() {
     assert!(!real.ui.tree().nodes.iter().any(|n| n.1.label() == Some("Close")));
     let first = |t: &Test<_>| t.ui.tree().nodes.iter().find(|n| n.1.role() == Role::Tab).unwrap().1.bounds();
     assert_eq!(first(&real), first(&mac));
-    for (clicks, commands) in [(1, &[crate::ui::Command::Drag][..]), (2, &[])] {
+    for (clicks, commands) in [(1, [crate::ui::Command::Drag]), (2, [crate::ui::Command::Maximize])] {
         real.event(Event::Move(480.0, 14.0));
         real.event(Event::Press { clicks });
         assert_eq!(real.ui.commands(), commands);

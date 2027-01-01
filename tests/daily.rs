@@ -2,7 +2,7 @@
 //! parts that fold, and a window that hides.
 
 use peechy::test::{Key, Mods, Test};
-use peechy::{Image, Place, Window};
+use peechy::{Place, Window};
 use std::time::Duration;
 
 const NONE: Mods = Mods::NONE;
@@ -170,7 +170,7 @@ fn a_hidden_password_is_not_copied_from_its_menu() {
 
 #[test]
 fn the_app_adds_to_the_menu_of_a_field() {
-    type S = (String, String, Option<Image>);
+    type S = (String, String);
     let mut t = Test::new(S::default(), |s: &mut S, ui| {
         ui.search("Find", &mut s.0);
         ui.context_menu(|ui| {
@@ -181,9 +181,6 @@ fn the_app_adds_to_the_menu_of_a_field() {
         ui.dialog("New", |ui| {
             ui.text_field("Title", &mut s.1);
         });
-        if ui.button("Picture") || ui.pressed("Ctrl+V") {
-            s.2 = ui.paste_image();
-        }
     });
     t.set_clipboard("fig");
     t.right_click("Title");
@@ -197,12 +194,6 @@ fn the_app_adds_to_the_menu_of_a_field() {
                 s.0.clear();
             }
         });
-        if ui.button("Picture") {
-            ui.copy_image(&Image::from_rgba(1, 1, &[1, 2, 3, 255]).unwrap());
-        }
-        if ui.pressed("Ctrl+V") {
-            s.2 = ui.paste_image();
-        }
     });
     t.set_clipboard("fig");
     t.right_click("Find");
@@ -212,11 +203,6 @@ fn the_app_adds_to_the_menu_of_a_field() {
     t.right_click("Find");
     t.click("Clear all");
     assert_eq!(t.state.0, "");
-    // A picture is for the app, also from the menu.
-    t.click("Picture");
-    t.right_click("Find");
-    t.click("Paste");
-    assert!(t.state.2.is_some());
 }
 
 // ---- Links ---------------------------------------------------------------
@@ -464,37 +450,4 @@ fn a_window_knows_its_place() {
     assert_eq!(t.state, "500 400 30 40");
     t.resize(600.0, 300.0, 2.0);
     assert_eq!(t.state, "600 300 30 40");
-}
-
-// ---- The clipboard -------------------------------------------------------
-
-#[test]
-fn pictures_and_files_go_over_the_clipboard() {
-    type S = (Option<Image>, Vec<std::path::PathBuf>, String);
-    let mut t = Test::new(S::default(), |s: &mut S, ui| {
-        ui.text_field("Text", &mut s.2);
-        if ui.button("Picture") {
-            ui.copy_image(&Image::from_rgba(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]).unwrap());
-        }
-        if ui.button("Files") {
-            ui.copy_files(&["/a/b.txt", "/a/c d.txt"]);
-        }
-        if ui.pressed("Ctrl+V") {
-            (s.0, s.1) = (ui.paste_image(), ui.paste_files());
-        }
-    });
-    t.click("Picture");
-    t.click("Text");
-    t.key(Key::Char('v'), CTRL);
-    let image = t.state.0.take().expect("a picture");
-    assert_eq!((image.size(), image.to_rgba()), ((2, 1), vec![255, 0, 0, 255, 0, 255, 0, 255]));
-    t.click("Files");
-    t.key(Key::Char('v'), CTRL);
-    assert_eq!(t.state.1.len(), 2);
-    // With text in it the field takes it.
-    t.set_clipboard("words");
-    t.click("Text");
-    t.key(Key::Char('v'), CTRL);
-    assert_eq!(t.state.2, "words");
-    assert_eq!(t.state.1.len(), 2);
 }

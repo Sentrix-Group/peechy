@@ -1,5 +1,6 @@
 //! The clipboard of the system, or one in memory for tests.
 
+#[cfg(feature = "clipboard-images")]
 use crate::Image;
 use std::path::PathBuf;
 
@@ -7,6 +8,7 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub(crate) struct Memory {
     text: String,
+    #[cfg(feature = "clipboard-images")]
     image: Option<(u32, u32, Vec<u8>)>,
     files: Vec<PathBuf>,
 }
@@ -35,6 +37,7 @@ impl Clipboard {
         }
     }
 
+    #[cfg(feature = "clipboard-images")]
     pub fn image(&mut self) -> Option<Image> {
         match self {
             Self::Memory(m) => m.image.as_ref().and_then(|(w, h, data)| Image::from_rgba(*w, *h, data)),
@@ -45,6 +48,7 @@ impl Clipboard {
         }
     }
 
+    #[cfg(feature = "clipboard-images")]
     pub fn set_image(&mut self, w: u32, h: u32, data: Vec<u8>) {
         match self {
             Self::Memory(m) => *m = Memory { image: Some((w, h, data)), ..Memory::default() },

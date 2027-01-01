@@ -35,6 +35,10 @@
 //! The window is light or dark as the system has it. A [`Theme`] changes
 //! colours and sizes: [`Window::themes`] for both, [`Window::theme`] for one.
 //!
+//! There are two features of Cargo. `dbus` is on: screen readers and the look of
+//! the system, on Linux. `clipboard-images` is off: `Ui::copy_image` and
+//! `Ui::paste_image`.
+//!
 //! Slow work goes in a [`Task`], and [`mod@test`] tests a screen without a window.
 
 #![warn(missing_docs)]
@@ -66,6 +70,7 @@ mod parts;
 mod place;
 mod prose;
 mod shortcut;
+mod system;
 mod task;
 pub mod test;
 #[cfg(test)]

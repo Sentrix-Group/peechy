@@ -20,9 +20,6 @@ It is an early version. It is not on crates.io yet, and the API still changes.
   you can change. There is also a [pixel theme](docs/demo.png).
 - Screens can be tested without opening a window.
 
-winit opens the window, parley shapes the text and accesskit talks to screen
-readers.
-
 ## Try it
 
 ```sh
@@ -58,6 +55,37 @@ The [guide](docs/guide.md) goes step by step to a small real app.
 
 Your app keeps its own state. peechy only remembers the focus, the scroll
 position and the text cursor.
+
+## What it is built on
+
+The widgets, the layout and the drawing are our own. What others already do well
+comes from them:
+
+- [winit](https://github.com/rust-windowing/winit) opens the window and softbuffer puts
+  the picture in it.
+- [parley](https://github.com/linebender/parley) finds the fonts and shapes the text,
+  skrifa and tiny-skia draw it.
+- [accesskit](https://github.com/AccessKit/accesskit) talks to screen readers.
+- arboard is for the clipboard, and on Linux mundy knows if the system is light or dark.
+
+With all that these need, an app gets this many crates of others:
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| peechy | 201 | 101 | 104 |
+| without `dbus` | 132 | 101 | 104 |
+
+Two features of Cargo change it:
+
+- `dbus` is on. Without it a Linux app is smaller, but screen readers cannot read it and
+  it stays light when the system is dark.
+- `clipboard-images` is off. It adds `copy_image` and `paste_image`, and 5 crates on
+  Linux, 6 on Windows and 16 on a Mac.
+
+The first release build of `hello` on Linux takes about 4 minutes with 3 jobs on our
+server, or 2 and a half without `dbus`. The program is 9.9 MB, or 6.1 MB.
+
+CI fails when there are more crates than in the table.
 
 ## License
 

@@ -150,7 +150,7 @@ if mode == "gallery" {
         let once = zip(all, all.dropFirst()).allSatisfy { larger ? $0 <= $1 : $0 >= $1 }
         let new = all.last ?? old
         look(larger ? new > old : new < old, "a double click \(name)")
-        look(once, "and only once")
+        if all.count > 1 { look(once, "and only once") } else { print("not reached: and only once") }
         shoot(larger ? "gallery-zoomed" : "gallery-back")
     }
 
