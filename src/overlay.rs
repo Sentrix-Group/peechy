@@ -212,6 +212,7 @@ impl Ui {
         self.set_clip(self.window());
         self.paint.flatten();
         self.behind = self.theme.float;
+        self.draw_toast();
         // A dialog that opened later takes its place.
         if let Some(m) = self.menu.take_if(|m| m.used && self.dialogs.last() == Some(&m.id)) {
             self.inside = Some(m.id);

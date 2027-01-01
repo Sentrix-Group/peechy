@@ -9,8 +9,10 @@ Say "pea-chee". [Bahasa Indonesia](README.id.md)
 It is an early version. It is not on crates.io yet, and the API still changes.
 
 - Draws its own widgets on the CPU, so it needs no GPU.
-- Buttons, switches, checkboxes, dropdowns, lists, menus, dialogs, fields for text,
-  numbers and passwords, pictures, a progress bar and its own title bar.
+- Buttons, switches, checkboxes, sliders, dropdowns, lists, tabs, menus, dialogs, short
+  messages, fields for text, numbers and passwords, pictures, a progress bar and its
+  own title bar.
+- Text that can be selected, links, and emoji in colour.
 - 43 icons, and your own from an SVG path. Keyboard shortcuts that are shown as each
   system writes them.
 - Works with the keyboard and gives screen readers a description of the window.
@@ -23,7 +25,7 @@ readers.
 
 ## Try it
 
-```
+```sh
 cargo run --release --example hello
 cargo run --release --example gallery
 cargo run --release --example demo
@@ -35,7 +37,7 @@ pixel theme or with `--plain` in the normal look. It sends nothing.
 
 ## Example
 
-```rust
+```rust,no_run
 fn main() -> peechy::Result {
     let mut name = String::new();
     let mut greeting = String::new();
@@ -52,6 +54,7 @@ fn main() -> peechy::Result {
 
 The window gets its title bar, padding and scrolling by itself. There are more in
 [examples](examples): settings, a list with notes, and copying in the background.
+The [guide](docs/guide.md) goes step by step to a small real app.
 
 Your app keeps its own state. peechy only remembers the focus, the scroll
 position and the text cursor.

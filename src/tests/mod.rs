@@ -1,5 +1,6 @@
 //! Tests that look inside, and what they share.
 
+mod fonts;
 mod layout;
 mod look;
 mod more;

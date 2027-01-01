@@ -10,7 +10,9 @@ use crate::{
     test::{Key, Mods},
 };
 use accesskit::{Action, ActionData, NodeId, Role, TextDirection, TextPosition, TextSelection};
-use parley::{Affinity, Cursor, Generation, OverflowWrap, PlainEditor, PlainEditorDriver, StyleProperty};
+use parley::{
+    Affinity, Cursor, FontVariations, Generation, OverflowWrap, PlainEditor, PlainEditorDriver, StyleProperty,
+};
 use std::{ops::Range, rc::Rc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,6 +75,8 @@ impl Field {
         let styles = self.editor.edit_styles();
         styles.insert(StyleProperty::FontFamily(text.family()));
         styles.insert(StyleProperty::FontSize(theme.text_size));
+        let optical = crate::text::optical(theme.text_size);
+        styles.insert(StyleProperty::FontVariations(FontVariations::List(optical.to_vec().into())));
         styles.insert(text.line_height(theme.text_size));
         // A long link also has to stay inside.
         styles.insert(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
@@ -191,7 +195,7 @@ impl Ui {
         stop: bool,
     ) -> bool {
         let t = self.theme.clone();
-        let id = NodeId(hash((field.0, "button", n)).max(2));
+        let id = inner_id(field, n);
         // The field keeps the keys.
         self.spot(id, r, Some(if stop { id } else { field }), Pointer::Hand);
         if stop {
@@ -534,6 +538,10 @@ impl Ui {
                 }
                 ('v', _) => {
                     let s = self.clipboard.get();
+                    // A picture or files, and those are for the app.
+                    if s.is_empty() {
+                        return false;
+                    }
                     self.drive(field, |d| insert(d, &s, sort));
                 }
                 // With nothing selected they are still for text.
@@ -819,6 +827,10 @@ impl Ui {
             self.add_node(run_id(id, i), run);
         }
     }
+}
+
+pub(crate) fn inner_id(field: Id, n: usize) -> Id {
+    NodeId(hash((field.0, "button", n)).max(2))
 }
 
 /// The part of a field that holds one line.

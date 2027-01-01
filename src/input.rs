@@ -20,6 +20,8 @@ pub(crate) enum Event {
         mods: Mods,
         repeat: bool,
     },
+    /// A button that is held does it again.
+    Again,
     /// Typed text, or text from an input method that is ready.
     Text(String),
     /// Text an input method is still working on, with its cursor in bytes.

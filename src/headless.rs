@@ -1,4 +1,5 @@
-use crate::ui::{Clipboard, Command, Id};
+use crate::clipboard::Clipboard;
+use crate::ui::{Command, Id};
 use crate::{Event, Ui, Waker, Window};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -11,11 +12,11 @@ pub(crate) struct Headless {
 
 impl Headless {
     pub fn new(window: Window, scale: f32) -> Self {
-        let (w, h) = window.size;
+        let (w, h) = window.place.map_or(window.size, |p| (p.w, p.h));
         let wakes = Arc::new(AtomicUsize::new(0));
         let count = wakes.clone();
         let waker = Waker::new(move || _ = count.fetch_add(1, Ordering::Relaxed));
-        let ui = Ui::new(window, Clipboard::Memory(String::new()), waker);
+        let ui = Ui::new(window, Clipboard::Memory(Default::default()), waker);
         let mut new = Self { ui, wakes };
         new.resize(w, h, scale);
         new

@@ -3,7 +3,7 @@ use crate::motion::Part;
 use crate::ui::{FADE, Id, Kind, Pointer};
 use crate::{Align, Color, Event, Icon, Image, Painter, Rect, Style, Ui, test::Key};
 use accesskit::{Action, Live, NodeId, Role, Toggled};
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 /// A line of a [`Ui::list`].
 ///
@@ -59,7 +59,7 @@ impl Ui {
         // In a dialog it is a little smaller.
         let size = if level > 1 && !t.pixel { t.title_size * 0.77 } else { t.title_size };
         let style = Style::new(size.round(), t.text).weight(weight);
-        self.lines(text, style, Role::Heading);
+        self.lines(text, style, Role::Heading, None);
         if let Some((_, node)) = self.nodes.last_mut() {
             node.set_level(level);
         }
@@ -74,7 +74,15 @@ impl Ui {
             false => (Style::new(t.text_size, t.text).weight(600.0), 20.0),
         };
         let r = self.take(h);
-        self.paint.text(text, Rect::new(r.x, r.y, r.w, 20.0), style);
+        if self.block.is_some() {
+            let s = self.paint.scale;
+            let l = self.paint.text.layout(text, &style, s, None);
+            let y = (r.y + 10.0) * s - self.paint.text.middle(&l);
+            let marks = self.paragraph(&l, text, (r.x * s, y), r);
+            self.paint.marked(&l, text, r.x * s, y, style.color, &marks);
+        } else {
+            self.paint.text(text, Rect::new(r.x, r.y, r.w, 20.0), style);
+        }
         let id = self.id("heading", text);
         let mut node = self.node(Role::Heading, text, r);
         node.set_level(2);
@@ -83,19 +91,21 @@ impl Ui {
 
     /// Text over as many lines as it needs.
     pub fn text(&mut self, text: &str) {
-        self.any_text(text);
+        self.any_text(text, None, Role::Label);
     }
 
     /// Text that a screen reader speaks by itself when it changes, such as
     /// "Saved.". Always call it, also while there is nothing to say.
     pub fn status(&mut self, text: &str) {
-        self.any_text(text);
+        self.any_text(text, None, Role::Label);
         if let Some((_, node)) = self.nodes.last_mut() {
             node.set_live(Live::Polite);
         }
     }
 
-    fn any_text(&mut self, text: &str) {
+    /// With links in it. `links` is the address of the whole text, or empty
+    /// to look for them. Gives the one that was pressed.
+    pub(crate) fn any_text(&mut self, text: &str, links: Option<&str>, role: Role) -> Option<Range<usize>> {
         let style = Style::new(self.theme.text_size, self.theme.soft);
         let wide = self.in_row().then(|| self.paint.text_width(text, style).ceil() + 1.0);
         self.begin(Gap::Block, wide);
@@ -105,19 +115,40 @@ impl Ui {
             let h = self.paint.text_height(text, self.area.w, style);
             self.take(((self.theme.button_height - h) / 2.0).max(0.0));
         }
-        self.lines(text, style, Role::Label);
+        let pressed = self.lines(text, style, role, links);
         if self.in_row() {
             let used = self.area.y - top;
             self.take((self.theme.button_height - used).max(0.0));
         }
+        pressed
     }
 
-    fn lines(&mut self, text: &str, style: Style, role: Role) {
-        let a = self.area;
-        let h = self.paint.paragraph(text, a.x, a.y, a.w, style);
-        let r = self.take(h);
+    fn lines(&mut self, text: &str, style: Style, role: Role, links: Option<&str>) -> Option<Range<usize>> {
+        let (a, s) = (self.area, self.paint.scale);
+        let l = self.paint.text.layout(text, &style, s, Some(a.w.max(1.0)));
+        let r = self.take(l.height() / s);
+        let (x, y) = (r.x * s, r.y * s);
+        let mut marks = self.paragraph(&l, text, (x, y), r);
+        if role == Role::Link {
+            // The whole text is one link, so that is the widget.
+            let (more, pressed) = self.links(&l, text, (x, y), links.unwrap_or_default());
+            marks.extend(more);
+            self.paint.marked(&l, text, x, y, style.color, &marks);
+            return pressed;
+        }
         // Not known by its text, or a change would be a new widget.
         let id = self.id("text", "");
+        if let Some(links) = links {
+            let mut node = self.node(role, "", r);
+            node.set_value(text);
+            self.open_node(id, node);
+            let (more, pressed) = self.links(&l, text, (x, y), links);
+            marks.extend(more);
+            self.paint.marked(&l, text, x, y, style.color, &marks);
+            self.close_node();
+            return pressed;
+        }
+        self.paint.marked(&l, text, x, y, style.color, &marks);
         let mut node = self.widget(role, "", r, &[]);
         if role == Role::Label {
             node.set_value(text);
@@ -133,6 +164,7 @@ impl Ui {
             node.set_label(text);
         }
         self.add_node(id, node);
+        None
     }
 
     /// The main button of a screen. True when it was just pressed.

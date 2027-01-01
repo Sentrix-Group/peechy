@@ -39,7 +39,16 @@
 
 #![warn(missing_docs)]
 
+/// The code in the guide has to compile too.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/guide.md")]
+#[doc = include_str!("../docs/guide.id.md")]
+#[doc = include_str!("../README.md")]
+struct Guide;
+
 mod choice;
+mod clipboard;
+mod emoji;
 mod field;
 mod frame;
 mod geom;
@@ -52,6 +61,9 @@ mod motion;
 mod number;
 mod overlay;
 mod paint;
+mod parts;
+mod place;
+mod prose;
 mod shortcut;
 mod task;
 pub mod test;
@@ -59,6 +71,7 @@ pub mod test;
 mod tests;
 mod text;
 mod theme;
+mod toast;
 mod ui;
 mod waker;
 mod widgets;
@@ -70,6 +83,7 @@ pub use icons::Icon;
 pub(crate) use input::Event;
 pub use number::Number;
 pub use paint::{Image, Painter};
+pub use place::Place;
 pub use task::{Task, Worker};
 pub use text::{Align, Style};
 pub use theme::{Color, Theme};

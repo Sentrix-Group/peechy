@@ -35,6 +35,9 @@ fn check(t: &Theme, name: &str) {
     for (what, c) in [("text", t.text), ("soft", t.soft), ("dim", t.dim)] {
         least(what, c, &all, 4.5);
     }
+    for (place, back) in all {
+        least("a link", t.link_on(back), &[(place, back)], 4.5);
+    }
     least("selected text", t.text, &[("selection", t.selection)], 4.5);
     least("danger", t.danger, &ground, 4.5);
     let pressed = t.card.with(t.danger, 0.13);

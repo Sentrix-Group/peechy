@@ -1,18 +1,21 @@
 //! The real window: winit for the window, softbuffer for the pixels.
 
-use crate::ui::{Clipboard, Command, Edge, Pointer, STEP};
+use crate::clipboard::Clipboard;
+use crate::ui::{Command, Edge, Pointer, STEP};
 use crate::{
-    Event, Image, Theme, Ui, Waker, Words,
+    Event, Image, Place, Theme, Ui, Waker, Words,
+    place::{Screen, fit},
     test::{Key, Mods},
 };
 use std::time::{Duration, Instant};
 use std::{fmt, num::NonZeroU32, rc::Rc};
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalPosition, LogicalSize},
+    dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
     event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle},
     keyboard::{Key as WinitKey, ModifiersState, NamedKey, PhysicalKey},
+    platform::modifier_supplement::KeyEventExtModifierSupplement,
     raw_window_handle::{self as raw, HasDisplayHandle, HasWindowHandle},
     window::{CursorIcon, ResizeDirection, WindowId},
 };
@@ -124,11 +127,12 @@ impl Ui {
 pub struct Window {
     pub(crate) name: String,
     pub(crate) size: (f32, f32),
-    min_size: (f32, f32),
+    pub(crate) min_size: (f32, f32),
     pub(crate) theme: Option<Theme>,
     pub(crate) themes: Box<(Theme, Theme)>,
     pub(crate) icon: Option<Image>,
     pub(crate) words: Words,
+    pub(crate) place: Option<Place>,
 }
 
 impl Window {
@@ -142,10 +146,11 @@ impl Window {
             themes: Box::new((Theme::light(), Theme::dark())),
             icon: None,
             words: Words::default(),
+            place: None,
         }
     }
 
-    /// The size it opens with.
+    /// The size it opens with, or smaller when the screen is.
     pub fn size(self, w: f32, h: f32) -> Self {
         Self { size: (w, h), ..self }
     }
@@ -202,7 +207,7 @@ fn open(window: Window, screen: impl FnMut(&mut Ui)) -> Result {
     let clipboard = match arboard::Clipboard::new() {
         Ok(c) => Clipboard::System(c),
         // Then copy and paste only work inside this window.
-        Err(_) => Clipboard::Memory(String::new()),
+        Err(_) => Clipboard::Memory(Default::default()),
     };
     let proxy = events.create_proxy();
     // Fails after the window closed. Then there is nothing to wake.
@@ -216,6 +221,7 @@ fn open(window: Window, screen: impl FnMut(&mut Ui)) -> Result {
     });
     let mut app = App {
         name: window.name.clone(),
+        place: window.place,
         sizes: (window.size, window.min_size),
         ui: Ui::new(window, clipboard, waker),
         screen,
@@ -225,6 +231,7 @@ fn open(window: Window, screen: impl FnMut(&mut Ui)) -> Result {
         start: Instant::now(),
         last_press: None,
         ime: false,
+        covered: false,
         error: None,
     };
     (app.ui.dark, app.ui.still) = (look.dark, look.still);
@@ -244,6 +251,8 @@ struct App<F> {
     name: String,
     /// At the start, and at least.
     sizes: ((f32, f32), (f32, f32)),
+    /// From the last time.
+    place: Option<Place>,
     screen: F,
     proxy: EventLoopProxy<Outside>,
     open: Option<Open>,
@@ -252,19 +261,30 @@ struct App<F> {
     /// When and where, and how many clicks in a row.
     last_press: Option<(Instant, (f32, f32), u8)>,
     ime: bool,
+    /// Other windows are over all of it, or it is minimised.
+    covered: bool,
     error: Option<Error>,
 }
 
 impl<F: FnMut(&mut Ui)> App<F> {
     fn open(&mut self, events: &ActiveEventLoop) -> Result {
         let ((w, h), (min_w, min_h)) = self.sizes;
+        let first = self.place.is_none();
+        let old = self.place.unwrap_or(Place { w, h, at: None, maximized: false });
+        // Only Windows puts a large window half outside of the screen.
+        let (place, _) = fit(old, (min_w, min_h), first, &screens(events), cfg!(windows));
         // Not visible yet: accesskit needs that, and it avoids a white flash.
         let look = winit::window::Window::default_attributes()
             .with_title(&self.name)
-            .with_inner_size(LogicalSize::new(w, h))
+            .with_inner_size(LogicalSize::new(place.w, place.h))
             .with_min_inner_size(LogicalSize::new(min_w, min_h))
             .with_decorations(false)
+            .with_maximized(place.maximized)
             .with_visible(false);
+        let look = match place.at {
+            Some((x, y)) => look.with_position(PhysicalPosition::new(x, y)),
+            None => look,
+        };
         #[cfg(windows)]
         let look = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(look, true);
         let window = Rc::new(events.create_window(look).map_err(error)?);
@@ -273,10 +293,34 @@ impl<F: FnMut(&mut Ui)> App<F> {
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(error)?;
         self.open = Some(Open { surface, access, window: window.clone() });
         self.ui.real = Some(window.clone());
+        (self.ui.normal, self.ui.maximized) = (Place { maximized: false, ..place }, place.maximized);
+        self.ui.hidden = true;
         self.draw()?;
-        window.set_visible(true);
-        window.request_redraw();
+        // The app can start hidden.
+        let hide = self.ui.commands.contains(&Command::Hide) && !self.wayland();
+        self.ui.commands.retain(|c| *c != Command::Hide || !hide);
+        if !hide {
+            self.appear();
+        }
+        self.commands(events);
         Ok(())
+    }
+
+    /// Shows a window that is hidden and has its picture.
+    fn appear(&mut self) {
+        self.ui.hidden = false;
+        self.covered = false;
+        let Some(o) = &self.open else { return };
+        o.window.set_visible(true);
+        if cfg!(target_os = "linux") {
+            // X11 forgets these for a hidden window.
+            match self.ui.normal.at {
+                _ if self.ui.maximized => o.window.set_maximized(true),
+                Some((x, y)) => o.window.set_outer_position(PhysicalPosition::new(x, y)),
+                None => {}
+            }
+        }
+        o.window.request_redraw();
     }
 
     fn draw(&mut self) -> Result {
@@ -288,7 +332,7 @@ impl<F: FnMut(&mut Ui)> App<F> {
         };
         // A Mac changes the frame for a moment to find this out, and then the
         // release of a click gets lost. There we only remember what we did.
-        if !cfg!(target_os = "macos") {
+        if !cfg!(target_os = "macos") && !self.ui.hidden {
             self.ui.maximized = o.window.is_maximized();
         }
         self.ui.time = self.start.elapsed();
@@ -322,16 +366,54 @@ impl<F: FnMut(&mut Ui)> App<F> {
         Ok(())
     }
 
+    /// A new picture, when somebody can see it.
+    fn again(&mut self, events: &ActiveEventLoop) {
+        // winit does not say when it is minimised.
+        let small = |o: &Open| !cfg!(target_os = "macos") && o.window.is_minimized() == Some(true);
+        if self.ui.hidden || self.covered || self.open.as_ref().is_some_and(small) {
+            self.think(events);
+        } else if let Some(o) = &self.open {
+            o.window.request_redraw();
+        }
+    }
+
     fn event(&mut self, events: &ActiveEventLoop, event: Event) {
         let shape = self.ui.pointer_shape();
         self.ui.time = self.start.elapsed();
         let draw = self.ui.event(event, &mut self.screen);
-        let commands = std::mem::take(&mut self.ui.commands);
-        let Some(o) = &self.open else { return };
-        if draw || shape != self.ui.pointer_shape() {
+        if let Some(o) = &self.open
+            && (draw || shape != self.ui.pointer_shape())
+        {
             o.window.request_redraw();
         }
-        for c in commands {
+        self.commands(events);
+    }
+
+    /// For a screen that cannot be seen now: only calls it, so that the app
+    /// can go on.
+    fn think(&mut self, events: &ActiveEventLoop) {
+        self.ui.time = self.start.elapsed();
+        self.ui.waker().done();
+        self.ui.think(&mut self.screen);
+        self.commands(events);
+    }
+
+    fn wayland(&self) -> bool {
+        let handle = self.open.as_ref().and_then(|o| o.window.display_handle().ok());
+        handle.is_some_and(|h| matches!(h.as_raw(), raw::RawDisplayHandle::Wayland(_)))
+    }
+
+    /// Does what the screen asked of its window.
+    fn commands(&mut self, events: &ActiveEventLoop) {
+        for c in std::mem::take(&mut self.ui.commands) {
+            let hidden = self.ui.hidden;
+            if c == Command::Show && hidden {
+                // First the picture, so that no old one is seen.
+                _ = self.draw();
+                self.appear();
+            }
+            let wayland = self.wayland();
+            let Some(o) = &self.open else { return };
             // A system that cannot do one of these ignores it.
             match c {
                 Command::Drag => _ = o.window.drag_window(),
@@ -345,7 +427,13 @@ impl<F: FnMut(&mut Ui)> App<F> {
                     let (x, y) = self.ui.pointer.unwrap_or_default();
                     o.window.show_window_menu(LogicalPosition::new(x, y));
                 }
+                Command::Hide if wayland => o.window.set_minimized(true),
+                Command::Hide => {
+                    self.ui.hidden = true;
+                    o.window.set_visible(false);
+                }
                 Command::Show => {
+                    self.covered = false;
                     if o.window.is_minimized() == Some(true) {
                         o.window.set_minimized(false);
                     }
@@ -383,20 +471,36 @@ impl<F: FnMut(&mut Ui)> App<F> {
             (m.control_key(), m.control_key())
         };
         let menu = m.shift_key() && e.logical_key == WinitKey::Named(NamedKey::F10);
-        if let Some(key) = if menu { Some(Key::Menu) } else { key(e) } {
+        let both = m.control_key() && m.alt_key() && !cfg!(target_os = "macos");
+        let plain = e.key_without_modifiers();
+        let (logical, types) = match both {
+            true => ctrl_alt(&e.logical_key, &plain, cfg!(windows)),
+            false if cfg!(target_os = "macos") => (Some(&e.logical_key), !m.super_key() && !m.control_key()),
+            false => (Some(&e.logical_key), !m.control_key() && !m.alt_key() && !m.super_key()),
+        };
+        if let Some(key) = if menu { Some(Key::Menu) } else { logical.and_then(|l| key(l, e.physical_key)) } {
             let mods = Mods { shift: m.shift_key(), command, word, alt: m.alt_key() };
             self.event(events, Event::Key { key, mods, repeat: e.repeat });
         }
-        let types = if cfg!(target_os = "macos") {
-            !m.super_key() && !m.control_key()
-        } else {
-            // AltGr can count as Ctrl and Alt together, and types letters.
-            m.control_key() == m.alt_key() && !m.super_key()
-        };
         if let Some(text) = e.text.as_ref().filter(|t| types && !t.chars().any(char::is_control)) {
             self.event(events, Event::Text(text.to_string()));
         }
     }
+}
+
+/// The main one first.
+fn screens(events: &ActiveEventLoop) -> Vec<Screen> {
+    let main = events.primary_monitor();
+    let others = events.available_monitors().filter(|m| Some(m) != main.as_ref());
+    main.clone()
+        .into_iter()
+        .chain(others)
+        .map(|m| {
+            let (at, size) = (m.position(), m.size());
+            Screen { x: at.x, y: at.y, w: size.width, h: size.height, scale: m.scale_factor() }
+        })
+        .filter(|s| s.w > 0 && s.h > 0 && s.scale > 0.0)
+        .collect()
 }
 
 fn direction(e: Edge) -> ResizeDirection {
@@ -412,13 +516,32 @@ fn direction(e: Edge) -> ResizeDirection {
     }
 }
 
-fn key(e: &KeyEvent) -> Option<Key> {
-    let named = match &e.logical_key {
+/// What a key means while Ctrl and Alt are both down: the key for a shortcut,
+/// and whether it types.
+///
+/// Windows also takes this for AltGr. There a key that gives another letter
+/// than without them only types, such as the euro on E. A key without such a
+/// letter has no name at all there, so its name without them counts. On Linux
+/// AltGr is a key of its own, so this is always a shortcut.
+fn ctrl_alt<'a>(logical: &'a WinitKey, plain: &'a WinitKey, windows: bool) -> (Option<&'a WinitKey>, bool) {
+    match (logical, plain) {
+        _ if !windows => (Some(logical), false),
+        (WinitKey::Character(a), WinitKey::Character(b)) if a.to_lowercase() != b.to_lowercase() => {
+            (None, true)
+        }
+        // An accent that waits for its letter.
+        (WinitKey::Dead(_), _) => (None, true),
+        _ => (Some(plain), false),
+    }
+}
+
+fn key(logical: &WinitKey, place: PhysicalKey) -> Option<Key> {
+    let named = match logical {
         WinitKey::Named(n) => n,
         WinitKey::Character(c) => {
             let c = c.chars().next()?.to_ascii_lowercase();
             // Ctrl+C also has to work on a keyboard with other letters.
-            return Some(Key::Char(if c.is_ascii() { c } else { by_place(e.physical_key)? }));
+            return Some(Key::Char(if c.is_ascii() { c } else { by_place(place)? }));
         }
         _ => return None,
     };
@@ -461,11 +584,11 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
         }
     }
 
-    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
-        if let (StartCause::ResumeTimeReached { .. }, Some(o)) = (cause, &self.open) {
+    fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) {
+        if let StartCause::ResumeTimeReached { .. } = cause {
             // Once. The next picture asks again if it needs to.
             self.ui.wake = None;
-            o.window.request_redraw();
+            self.again(events);
         }
     }
 
@@ -491,8 +614,8 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
             let next = self.ui.time + PACE;
             if self.start.elapsed() < next {
                 self.ui.wake = Some(self.ui.wake.map_or(next, |w| w.min(next)));
-            } else if let Some(o) = &self.open {
-                o.window.request_redraw();
+            } else {
+                self.again(events);
             }
             return;
         };
@@ -512,6 +635,10 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
         let Some(o) = &mut self.open else { return };
         o.access.process_event(&o.window, &event);
         let scale = o.window.scale_factor();
+        // Somebody uses it, so it is in view.
+        if matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::KeyboardInput { .. }) {
+            self.covered = false;
+        }
         match event {
             WindowEvent::CloseRequested => self.event(events, Event::Close),
             WindowEvent::RedrawRequested => {
@@ -519,6 +646,16 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
                     self.error = Some(e);
                     events.exit();
                 }
+                self.commands(events);
+            }
+            WindowEvent::Occluded(yes) => {
+                self.covered = yes;
+                o.window.request_redraw();
+            }
+            // Windows puts a minimised window far away.
+            WindowEvent::Moved(p) if p.x > -30_000 => {
+                self.ui.time = self.start.elapsed();
+                self.ui.moved(Some((p.x, p.y)), None);
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => o.window.request_redraw(),
             WindowEvent::Focused(active) => self.event(events, Event::Active(active)),
@@ -562,5 +699,35 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
             WindowEvent::DroppedFile(path) => self.event(events, Event::File(path)),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::keyboard::{KeyCode, NativeKey};
+
+    #[test]
+    fn ctrl_and_alt_are_a_shortcut_or_a_letter() {
+        let letter = |c: &str| WinitKey::Character(c.into());
+        let none = WinitKey::Unidentified(NativeKey::Windows(83));
+        let (e, s) = (letter("e"), letter("s"));
+        // AltGr makes a letter of its own.
+        assert_eq!(ctrl_alt(&letter("\u{20ac}"), &e, true), (None, true));
+        assert_eq!(ctrl_alt(&letter("@"), &letter("q"), true), (None, true));
+        assert_eq!(ctrl_alt(&WinitKey::Dead(Some('~')), &letter("+"), true), (None, true));
+        // It does not, so this is Ctrl+Alt+S.
+        assert_eq!(ctrl_alt(&none, &s, true), (Some(&s), false));
+        assert_eq!(ctrl_alt(&letter("S"), &s, true), (Some(&s), false));
+        let enter = WinitKey::Named(NamedKey::Enter);
+        assert_eq!(ctrl_alt(&enter, &enter, true), (Some(&enter), false));
+        // With Shift a digit is another sign, and that is not AltGr.
+        let sign = letter("!");
+        assert_eq!(ctrl_alt(&sign, &letter("1"), false), (Some(&sign), false));
+
+        let place = PhysicalKey::Code(KeyCode::KeyE);
+        assert_eq!(key(&letter("E"), place), Some(Key::Char('e')));
+        // A keyboard with other letters.
+        assert_eq!(key(&letter("\u{0443}"), place), Some(Key::Char('e')));
     }
 }

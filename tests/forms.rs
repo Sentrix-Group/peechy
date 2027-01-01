@@ -491,3 +491,35 @@ fn a_test_has_no_window_for_a_file_dialog() {
     use winit::raw_window_handle::HasWindowHandle;
     Test::new((), |_, ui| assert!(ui.window_handle().window_handle().is_err()));
 }
+
+#[test]
+fn a_number_button_goes_on_while_it_is_held() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    let mut t = Test::new(5, |s: &mut i32, ui| _ = ui.number("Copies", s, 1..=9));
+    let r = t.place("More");
+    t.move_to(r.x + 5.0, r.y + 5.0);
+    t.hold();
+    assert_eq!(t.state, 6);
+    assert_eq!(t.next_draw(), Some(ms(400)));
+    t.wait(ms(390));
+    assert_eq!(t.state, 6);
+    t.wait(ms(10));
+    t.wait(ms(50));
+    assert_eq!(t.state, 8);
+    // Beside the button it waits, and comes back.
+    t.move_to(5.0, 5.0);
+    t.wait(ms(50));
+    assert_eq!(t.state, 8);
+    t.move_to(r.x + 5.0, r.y + 5.0);
+    t.wait(ms(50));
+    assert_eq!(t.state, 9);
+    // At the limit, and after it is let go, the window rests.
+    t.wait(ms(50));
+    assert_eq!((t.state, t.next_draw()), (9, None));
+    t.release();
+    assert_eq!((t.state, t.next_draw()), (9, None));
+    t.click("Less");
+    t.wait(ms(900));
+    assert_eq!((t.state, t.next_draw()), (8, None));
+}

@@ -95,7 +95,9 @@ impl Color {
 pub struct Theme {
     /// Font family, or `None` for the font of the system.
     pub family: Option<&'static str>,
-    /// Font files that come with the theme.
+    /// Font files that come with the theme. What the family does not have,
+    /// such as emoji or other letters, comes from the others in here first,
+    /// and then from the fonts of the system.
     pub fonts: &'static [&'static [u8]],
     /// Size of a title, in points.
     pub title_size: f32,
@@ -345,6 +347,13 @@ impl Theme {
         }
         self.shadow.0 = c.with(self.back, 0.4);
         self
+    }
+
+    /// The accent for text on `back`, darker or lighter when it has to be.
+    pub(crate) fn link_on(&self, back: Color) -> Color {
+        let away = if back.light() < 0.18 { 0.015 } else { -0.015 };
+        let all = (0..60).map(|i| if i == 0 { self.accent } else { self.accent.lighter(i as f32 * away) });
+        all.into_iter().find(|c| c.contrast(back) >= 4.5).unwrap_or(self.text)
     }
 
     pub(crate) fn is_dark(&self) -> bool {

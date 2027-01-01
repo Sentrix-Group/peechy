@@ -1,4 +1,4 @@
-use crate::text::{Coverage, Text};
+use crate::text::{Coverage, Glyph, Text};
 use crate::{Align, Color, Icon, Rect, Style, Theme};
 use parley::Layout;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -34,6 +34,16 @@ impl Image {
         Some(Self { pixels, sizes: Some(RefCell::default()) })
     }
 
+    /// Four bytes for each pixel: red, green, blue and alpha. To save or send
+    /// a picture that came from [`Ui::paste_image`](crate::Ui::paste_image).
+    pub fn to_rgba(&self) -> Vec<u8> {
+        let bytes = |p: &PremultipliedColorU8| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        };
+        self.pixels.pixels().iter().flat_map(bytes).collect()
+    }
+
     /// Not a small drawing with hard pixels.
     pub(crate) fn is_photo(&self) -> bool {
         self.sizes.is_some()
@@ -54,7 +64,7 @@ impl Image {
 
 /// Every new pixel is the average of the part it covers. First the rows and
 /// then the columns, so that a large picture costs little.
-fn shrink(from: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
+pub(crate) fn shrink(from: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
     let mut new = Pixmap::new(w, h)?;
     let (old_w, old_h) = (from.width() as usize, from.height() as usize);
     let (w, h) = (w as usize, h as usize);
@@ -420,6 +430,18 @@ impl Painter {
         self.path(p, Some(width), color);
     }
 
+    /// A small disc that does not have to be on whole pixels, or a square in
+    /// a theme with hard edges.
+    pub(crate) fn dot(&mut self, r: Rect, color: Color) {
+        if self.hard {
+            return self.fill(r, color);
+        }
+        let s = self.scale;
+        let mut p = PathBuilder::new();
+        p.push_circle((r.x + r.w / 2.0) * s, (r.y + r.h / 2.0) * s, r.w / 2.0 * s);
+        self.path(p, None, color);
+    }
+
     pub(crate) fn clear_icons(&mut self) {
         self.icons.clear();
     }
@@ -507,8 +529,13 @@ impl Painter {
                 sizes.len() - 1
             }
         };
-        let from = sizes[made].pixels();
-        self.each(place, |p, x, y| {
+        self.blend(&sizes[made], place[0], place[1]);
+    }
+
+    /// Puts pixels with alpha over what is there. `x` and `y` are in pixels.
+    fn blend(&mut self, new: &Pixmap, x: i32, y: i32) {
+        let (from, w) = (new.pixels(), new.width());
+        self.each([x, y, x + w as i32, y + new.height() as i32], |p, x, y| {
             let new = from[(y as u32 * w + x as u32) as usize];
             let rest = 255 - u32::from(new.alpha());
             let part = |new: u8, old: u8| new.saturating_add(((u32::from(old) * rest + 127) / 255) as u8);
@@ -612,14 +639,34 @@ impl Painter {
 
     /// `x` and `y` are in pixels.
     pub(crate) fn layout(&mut self, layout: &Layout<()>, text: &str, x: f32, y: f32, color: Color) {
+        self.marked(layout, text, x, y, color, &[]);
+    }
+
+    /// The same, with other colours in some places.
+    pub(crate) fn marked(
+        &mut self,
+        layout: &Layout<()>,
+        text: &str,
+        x: f32,
+        y: f32,
+        color: Color,
+        marks: &[(Rect, Color)],
+    ) {
         if !self.on {
             return;
         }
         let mut all = Vec::new();
         let rows = self.clip[1] as f32..self.clip[3] as f32;
-        self.text.glyphs(layout, text, x, y, rows, |c, x, y| all.push((c, x, y)));
+        self.text.glyphs(layout, text, (x, y), rows, color, |c, x, y| all.push((c, x, y)));
         for (c, x, y) in all {
-            self.cover(&c, x, y, color);
+            match &*c {
+                Glyph::Ink(c) => {
+                    let (gx, gy) = ((x + 1) as f32 / self.scale, y as f32 / self.scale);
+                    let mark = marks.iter().find(|m| m.0.contains((gx, gy)));
+                    self.cover(c, x, y, mark.map_or(color, |m| m.1));
+                }
+                Glyph::Picture(p) => self.blend(&p.pixels, x + p.x, y + p.y),
+            }
         }
     }
 }

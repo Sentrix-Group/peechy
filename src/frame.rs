@@ -2,7 +2,7 @@
 
 use crate::motion::Part;
 use crate::ui::{Command, Kind, Pointer};
-use crate::{Align, Color, Event, Rect, Style, Ui, test::Key};
+use crate::{Align, Color, Rect, Style, Ui};
 use accesskit::{Action, Role};
 
 /// Below this width the title bar uses less space.
@@ -210,22 +210,7 @@ impl Ui {
 
         // One stop for Tab, the arrows go through it.
         let menu = self.id("tabs", "");
-        if self.takes_keys(menu)
-            && let Some(Event::Key { key, .. }) = self.event
-        {
-            let last = names.len().saturating_sub(1);
-            let new = match key {
-                Key::Left => Some(chosen.saturating_sub(1)),
-                Key::Right => Some((*chosen + 1).min(last)),
-                Key::Home => Some(0),
-                Key::End => Some(last),
-                _ => None,
-            };
-            if let Some(new) = new {
-                *chosen = new;
-                self.event = None;
-            }
-        }
+        self.tab_keys(menu, chosen, names.len());
         // It does not scroll with the page.
         let region = self.region.take();
         self.focusable(menu, all, Kind::Other);

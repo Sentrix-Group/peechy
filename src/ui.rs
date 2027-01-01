@@ -1,14 +1,17 @@
 //! What happens around the widgets: events, focus, scrolling and the tree for
 //! screen readers. The widgets are in `widgets.rs` and `field.rs`.
 
+use crate::clipboard::Clipboard;
 use crate::field::Field;
 use crate::frame::Buttons;
 use crate::layout::{Extra, Flow, Gap, Page, hash};
 use crate::menu::{Lines, Menu};
 use crate::motion::{Glide, Part};
 use crate::overlay::{Tip, TipText};
+use crate::prose::{Block, Selected};
+use crate::toast::Toast;
 use crate::{
-    Color, Event, Image, Painter, Rect, Theme, Waker, Window, Words,
+    Color, Event, Image, Painter, Place, Rect, Theme, Waker, Window, Words,
     test::{Key, Mods},
 };
 use accesskit::{Action, ActionData, Affine, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
@@ -25,6 +28,9 @@ pub(crate) const ROOT: Id = NodeId(1);
 pub(crate) const STEP: f32 = 48.0;
 /// Height at the bottom of a scrolling part where its content fades.
 pub(crate) const FADE: f32 = 44.0;
+/// A button that is held waits this long, and then does it at this pace.
+const HOLD: Duration = Duration::from_millis(400);
+const AGAIN: Duration = Duration::from_millis(50);
 /// The edge of the window that changes its size.
 const EDGE: f32 = 5.0;
 
@@ -41,8 +47,9 @@ pub(crate) enum Command {
     Minimize,
     Maximize,
     Menu,
-    /// To the front, because the screen has a question.
+    /// To the front, also when it was hidden.
     Show,
+    Hide,
     Close,
 }
 
@@ -110,30 +117,6 @@ pub(crate) struct Stop {
     pub kind: Kind,
 }
 
-pub(crate) enum Clipboard {
-    Memory(String),
-    System(arboard::Clipboard),
-}
-
-impl Clipboard {
-    pub fn get(&mut self) -> String {
-        match self {
-            Self::Memory(s) => s.clone(),
-            Self::System(c) => c.get_text().unwrap_or_default(),
-        }
-    }
-
-    pub fn set(&mut self, text: &str) {
-        match self {
-            Self::Memory(s) => *s = text.to_owned(),
-            // Nothing useful to do when another program holds the clipboard.
-            // Other programs on Windows expect their own line breaks.
-            Self::System(c) if cfg!(windows) => _ = c.set_text(text.replace('\n', "\r\n")),
-            Self::System(c) => _ = c.set_text(text),
-        }
-    }
-}
-
 /// What the screen of the app gets. Every call adds a widget below the last
 /// one, and says at once what the user did with it.
 ///
@@ -161,6 +144,11 @@ pub struct Ui {
     pub(crate) frame: bool,
     size: (f32, f32),
     pub(crate) maximized: bool,
+    /// Nobody can see it until the app shows it again.
+    pub(crate) hidden: bool,
+    /// Where it is when it is not maximised, and where it went just now.
+    pub(crate) normal: Place,
+    pub(crate) moving: Option<(Place, Duration)>,
     pub(crate) active: bool,
     pub(crate) time: Duration,
     pub(crate) clipboard: Clipboard,
@@ -191,6 +179,12 @@ pub struct Ui {
     pub(crate) fields: HashMap<Id, Field>,
     pub(crate) menu: Option<Menu>,
     pub(crate) tip: Option<Tip>,
+    pub(crate) toast: Option<Toast>,
+    /// How many there were.
+    pub(crate) toasts: u64,
+    /// Its button that was pressed, until the screen saw it.
+    pub(crate) toast_hit: Option<String>,
+    pub(crate) selected: Option<Selected>,
     /// The pointer was used last, and not the keyboard.
     pub(crate) pointing: bool,
 
@@ -213,6 +207,8 @@ pub struct Ui {
     pub(crate) next: Extra,
     pub(crate) now: Extra,
     pub(crate) lines: Option<Lines>,
+    /// The texts that can be selected together.
+    pub(crate) block: Option<Block>,
     /// A key that no widget wanted, for the shortcuts.
     pub(crate) hotkey: Option<(Key, Mods)>,
     /// A list here is a menu of the window, without a box around it.
@@ -242,6 +238,8 @@ pub struct Ui {
     pub(crate) said: Vec<String>,
     /// What a number field shows while it has the focus, and its number.
     pub(crate) drafts: HashMap<Id, (String, f64)>,
+    /// The button that is held, and when it does it again.
+    hold: Option<(Id, Duration)>,
     /// What is left of the wheel, when it was less than a step.
     pub(crate) wheel: f32,
     files: Vec<PathBuf>,
@@ -270,7 +268,7 @@ pub(crate) fn bounds(r: Rect) -> accesskit::Rect {
 
 impl Ui {
     pub(crate) fn new(window: Window, clipboard: Clipboard, waker: Waker) -> Self {
-        let Window { name, theme: fixed, themes, icon, words, .. } = window;
+        let Window { name, size: (w, h), theme: fixed, themes, icon, words, place, .. } = window;
         let theme = fixed.clone().unwrap_or_else(|| themes.0.clone());
         Self {
             paint: Painter::new(&theme),
@@ -291,6 +289,9 @@ impl Ui {
             frame: true,
             size: (0.0, 0.0),
             maximized: false,
+            hidden: false,
+            normal: place.unwrap_or(Place { w, h, at: None, maximized: false }),
+            moving: None,
             active: true,
             time: Duration::ZERO,
             clipboard,
@@ -311,6 +312,11 @@ impl Ui {
             fields: HashMap::new(),
             menu: None,
             tip: None,
+            toast: None,
+            toasts: 0,
+            toast_hit: None,
+            selected: None,
+            block: None,
             pointing: true,
             event: None,
             area: Rect::default(),
@@ -345,6 +351,7 @@ impl Ui {
             seen_before: HashMap::new(),
             said: Vec::new(),
             drafts: HashMap::new(),
+            hold: None,
             wheel: 0.0,
             files: Vec::new(),
             tip_text: None,
@@ -360,6 +367,7 @@ impl Ui {
     pub(crate) fn resize(&mut self, w: u32, h: u32, scale: f32) {
         self.paint.resize(w, h, scale);
         self.size = (w as f32 / scale, h as f32 / scale);
+        self.moved(None, Some(self.size));
     }
 
     // ---- For the app -----------------------------------------------------
@@ -417,6 +425,34 @@ impl Ui {
         self.waker.clone()
     }
 
+    /// Hides the window, for an app that goes on in the tray. Then nothing is
+    /// drawn, but the screen is still called when a [`Waker`] asks for it, so
+    /// that it can call [`Ui::show`]. Called in the first picture, the window
+    /// starts hidden. Wayland cannot hide a window, so there it is minimised.
+    ///
+    /// ```no_run
+    /// # let (_send, clicks) = std::sync::mpsc::channel::<()>();
+    /// # peechy::run("Tray", move |ui| {
+    /// if ui.closing() {
+    ///     ui.keep_open();
+    ///     ui.hide();
+    /// }
+    /// if clicks.try_recv().is_ok() {
+    ///     ui.show();
+    /// }
+    /// # }).unwrap();
+    /// ```
+    pub fn hide(&mut self) {
+        self.commands.push(Command::Hide);
+    }
+
+    /// Brings the window to the front, also when it was hidden or minimised.
+    /// Some systems let only the user choose the front window, and then mark
+    /// it in the task bar.
+    pub fn show(&mut self) {
+        self.commands.push(Command::Show);
+    }
+
     /// Closes the window, without asking.
     pub fn close(&mut self) {
         self.commands.push(Command::Close);
@@ -451,6 +487,39 @@ impl Ui {
     /// The text on the clipboard. Empty when there is none.
     pub fn paste(&mut self) -> String {
         self.clipboard.get()
+    }
+
+    /// Puts a picture on the clipboard.
+    pub fn copy_image(&mut self, image: &Image) {
+        let (w, h) = image.size();
+        self.clipboard.set_image(w, h, image.to_rgba());
+    }
+
+    /// The picture on the clipboard. None when there is none. In a text field
+    /// Ctrl+V is for text, and without text it comes here:
+    ///
+    /// ```no_run
+    /// # let mut photo = None;
+    /// # peechy::run("Photo", move |ui| {
+    /// if ui.pressed("Ctrl+V") {
+    ///     photo = ui.paste_image();
+    /// }
+    /// # }).unwrap();
+    /// ```
+    pub fn paste_image(&mut self) -> Option<Image> {
+        self.clipboard.image()
+    }
+
+    /// Puts files on the clipboard, for a file manager to copy. They have to
+    /// exist.
+    pub fn copy_files(&mut self, files: &[impl AsRef<Path>]) {
+        self.clipboard.set_files(files.iter().map(|f| f.as_ref().to_owned()).collect());
+    }
+
+    /// The files on the clipboard, after somebody copied them in a file
+    /// manager. Empty when there are none.
+    pub fn paste_files(&mut self) -> Vec<PathBuf> {
+        self.clipboard.files()
     }
 
     /// Files that were just dropped on the window. On Wayland this does not
@@ -627,6 +696,27 @@ impl Ui {
             self.event = None;
         }
         yes
+    }
+
+    /// For a button that works while it is held: true when it goes down, and
+    /// then again and again, as with a key.
+    pub(crate) fn held(&mut self, id: Id) -> bool {
+        if !self.live() || self.pressed != Some(id) {
+            return false;
+        }
+        let wait = match self.event {
+            Some(Event::Press { .. }) => HOLD,
+            Some(Event::Again) => AGAIN,
+            // It is done.
+            Some(Event::Release) => {
+                self.event = None;
+                return false;
+            }
+            _ => return false,
+        };
+        self.event = None;
+        self.hold = Some((id, self.time + wait));
+        self.hover == Some(id)
     }
 
     /// A request from a screen reader for this widget.
@@ -812,12 +902,26 @@ impl Ui {
                 return true;
             }
         }
+        if self.pressed.is_none() || released {
+            self.hold = None;
+        }
         if released {
             self.pressed = None;
             self.grab = None;
         }
+        if self.toast_hit.is_some() {
+            // It is drawn after the screen, which now gets to know it.
+            self.pass(None, screen);
+            self.toast_hit = None;
+            return true;
+        }
         if close {
-            self.commands.push(if self.keep_open { Command::Show } else { Command::Close });
+            match self.keep_open {
+                false => self.commands.push(Command::Close),
+                // It has a question, so it has to be seen.
+                true if !self.commands.contains(&Command::Hide) => self.commands.push(Command::Show),
+                true => {}
+            }
         }
         if std::mem::take(&mut self.ask_close) {
             self.event(Event::Close, screen);
@@ -826,8 +930,18 @@ impl Ui {
         left.is_none_or(|e| self.default(&e))
     }
 
+    /// Calls the screen while nobody can see it.
+    pub(crate) fn think(&mut self, screen: Screen) {
+        self.wake = None;
+        self.paint.on = false;
+        self.pass(None, screen);
+    }
+
     /// Draws the screen into the pixels.
     pub(crate) fn draw(&mut self, screen: Screen) {
+        if self.hold.take_if(|h| h.1 <= self.time).is_some() {
+            self.event(Event::Again, screen);
+        }
         self.paint.on = true;
         // Again when the first time moved something, for example a scroll
         // position that was too far down.
@@ -845,6 +959,9 @@ impl Ui {
             }
         }
         self.glides.retain(|_, g| g.seen);
+        if let Some((_, at)) = self.hold {
+            self.redraw_after(at.saturating_sub(self.time));
+        }
     }
 
     fn pass(&mut self, event: Option<Event>, screen: Screen) {
@@ -919,6 +1036,7 @@ impl Ui {
         self.area = self.window();
         self.region = None;
         self.flow = None;
+        self.block = None;
         self.title = None;
         self.ime = None;
         self.spots.clear();
@@ -973,7 +1091,8 @@ impl Ui {
 
     /// Leaves only one node and what is in it, directly in the window.
     fn only_node(&mut self, top: Id) {
-        let mut keep = HashSet::from([ROOT, top]);
+        let toast = self.toast.as_ref().map(|t| t.id);
+        let mut keep: HashSet<Id> = [ROOT, top].into_iter().chain(toast).collect();
         // A node comes after what is in it, so parents are met first.
         for (id, node) in self.nodes.iter().rev() {
             if *id != ROOT && keep.contains(id) {
@@ -982,7 +1101,7 @@ impl Ui {
         }
         self.nodes.retain(|n| keep.contains(&n.0));
         if let Some((_, root)) = self.nodes.last_mut() {
-            root.set_children(vec![top]);
+            root.set_children([top].into_iter().chain(toast).collect::<Vec<_>>());
         }
     }
 

@@ -96,6 +96,7 @@ pub struct Test<S> {
     ui: Headless,
     screen: Screen<S>,
     closed: bool,
+    hidden: bool,
 }
 
 impl<S> Test<S> {
@@ -111,8 +112,13 @@ impl<S> Test<S> {
         state: S,
         screen: impl FnMut(&mut S, &mut Ui) + 'static,
     ) -> Self {
-        let mut new =
-            Self { state, ui: Headless::new(window, scale), screen: Box::new(screen), closed: false };
+        let mut new = Self {
+            state,
+            ui: Headless::new(window, scale),
+            screen: Box::new(screen),
+            closed: false,
+            hidden: false,
+        };
         new.ui.ui.still = true;
         new.draw();
         new
@@ -121,12 +127,19 @@ impl<S> Test<S> {
     /// Draws the screen again.
     pub fn draw(&mut self) {
         self.ui.draw(|ui| (self.screen)(&mut self.state, ui));
+        for c in self.ui.commands() {
+            match c {
+                Command::Close => self.closed = true,
+                Command::Hide => self.hidden = true,
+                Command::Show => self.hidden = false,
+                _ => {}
+            }
+        }
     }
 
     fn event(&mut self, e: Event) {
         self.ui.event(e, |ui| (self.screen)(&mut self.state, ui));
         self.draw();
-        self.closed |= self.ui.commands().contains(&Command::Close);
     }
 
     // ---- Looking ---------------------------------------------------------
@@ -177,6 +190,11 @@ impl<S> Test<S> {
     /// The window was closed.
     pub fn closed(&self) -> bool {
         self.closed
+    }
+
+    /// The app hid the window with [`Ui::hide`].
+    pub fn hidden(&self) -> bool {
+        self.hidden
     }
 
     /// When the screen wants to be drawn again by itself. None means that the
@@ -230,7 +248,18 @@ impl<S> Test<S> {
 
     /// A click where the pointer is, see [`Test::move_to`].
     pub fn press(&mut self) {
+        self.hold();
+        self.release();
+    }
+
+    /// The button of the mouse goes down where the pointer is. Move it then to
+    /// drag, or let time go by to hold it.
+    pub fn hold(&mut self) {
         self.event(Event::Press { clicks: 1 });
+    }
+
+    /// The button of the mouse goes up.
+    pub fn release(&mut self) {
         self.event(Event::Release);
     }
 

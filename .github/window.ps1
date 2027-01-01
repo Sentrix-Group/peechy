@@ -140,13 +140,20 @@ Check ($demo.ExitCode -eq 0) 'it ends without an error'
 # The dropdown "Look": opened by mouse, chosen with the keyboard.
 $gallery = Open 'gallery'
 $w = $gallery.MainWindowHandle
+$g = Place
+$area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+Write-Host "place $g in $area"
+$in = $g.X -ge $area.Left -and $g.Y -ge $area.Top -and $g.X + $g.W -le $area.Right -and $g.Y + $g.H -le $area.Bottom
+Check $in 'it opens wholly on the screen'
 $looks = @{}
 foreach ($look in 'light', 'dark') {
-    $before = Part 60 480 120 90
-    Click 100 606
+    # It is at the bottom, and the list opens above it.
+    $h = (Place).H
+    $before = Part 60 ($h - 160) 120 90
+    Click 100 ($h - 34)
     Start-Sleep -Milliseconds 400
     Shot "5-dropdown-$look"
-    Check ((Part 60 480 120 90) -ne $before) 'a click opens the dropdown'
+    Check ((Part 60 ($h - 160) 120 90) -ne $before) 'a click opens the dropdown'
     [System.Windows.Forms.SendKeys]::SendWait($look.Substring(0, 1))
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
     Start-Sleep 1
@@ -154,4 +161,8 @@ foreach ($look in 'light', 'dark') {
     $looks[$look] = Part 300 60 200 60
 }
 Check ($looks.light -ne $looks.dark) 'a letter and Enter choose another look'
+# For a look at emoji and other letters with the fonts of Windows.
+Click 100 210
+Start-Sleep 1
+Shot '7-messages'
 $gallery.Kill()

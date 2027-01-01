@@ -58,6 +58,11 @@ jobs:
             screencapture -x shots/gallery-$look.png || echo "no picture"
             kill "$gallery"
           done
+          # Emoji and other letters with the fonts of the system.
+          target/release/examples/gallery light messages & gallery=$!
+          sleep 4
+          screencapture -x shots/messages.png || echo "no picture"
+          kill "$gallery"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.os != 'Linux'
         with:

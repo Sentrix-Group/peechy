@@ -5,17 +5,21 @@ use std::time::Duration;
 
 fn main() -> peechy::Result {
     let mut app = Orchard::new();
-    // `gallery dark` opens it dark.
+    // `gallery dark messages` opens it dark, with that page.
     let look = std::env::args().nth(1).unwrap_or_default();
     app.look = LOOKS.iter().position(|l| l.eq_ignore_ascii_case(&look)).unwrap_or(0);
+    if let Some(page) = std::env::args().nth(2) {
+        app.page = PAGES.iter().position(|p| p.0.eq_ignore_ascii_case(&page));
+    }
     Window::new("Orchard").size(920.0, 640.0).run(move |ui| app.screen(ui))
 }
 
-const PAGES: [(&str, Icon); 7] = [
+const PAGES: [(&str, Icon); 8] = [
     ("Today", Icon::CALENDAR),
     ("Baskets", Icon::FOLDER),
     ("Delivery", Icon::SEND),
     ("Journal", Icon::EDIT),
+    ("Messages", Icon::USER),
     ("Settings", Icon::SETTINGS),
     ("Buttons", Icon::STAR),
     ("Fields", Icon::CHECK),
@@ -39,6 +43,31 @@ const MARKETS: [&str; 14] = [
     "South Gate",
     "Water Lane",
 ];
+
+/// Who, and what they wrote.
+type Letter = (&'static str, &'static str);
+
+const LETTERS: [Letter; 3] = [
+    (
+        "Nadia, Harbour Hall",
+        "Good morning! \u{1f351}\u{1f44d}\u{1f3fd} All twelve baskets were gone by ten. \
+         The way to our new stand is on https://example.com/harbour-hall, \
+         and for a call there is mailto:nadia@example.com.",
+    ),
+    ("Karim", "سلام، الخوخ لذيذ جدا \u{1f60b} شكرا لكم!"),
+    ("Yael and Hanako", "שלום, נבוא ביום שישי עם 6 ארגזים. 桃の箱を六つお願いします。\u{2764}\u{fe0f}"),
+];
+
+/// Messages from the markets.
+struct Post {
+    folder: usize,
+    letters: Vec<Letter>,
+    removed: Option<Letter>,
+    bell: u32,
+    more: bool,
+    night: bool,
+    fetching: Option<Task<()>>,
+}
 
 struct Basket {
     name: String,
@@ -67,6 +96,7 @@ struct Orchard {
     search: String,
     by_weight: bool,
     order: Order,
+    post: Post,
 }
 
 /// A delivery to a market.
@@ -117,6 +147,15 @@ impl Orchard {
             photos: (0..4).filter_map(peach).collect(),
             search: String::new(),
             by_weight: false,
+            post: Post {
+                folder: 0,
+                letters: LETTERS.to_vec(),
+                removed: None,
+                bell: 70,
+                more: false,
+                night: true,
+                fetching: None,
+            },
             order: Order {
                 market: 5,
                 boxes: 0,
@@ -147,9 +186,10 @@ impl Orchard {
             Some(1) => self.baskets(ui),
             Some(2) => self.delivery(ui),
             Some(3) => self.journal(ui),
-            Some(4) => self.settings(ui),
-            Some(5) => self.buttons(ui),
-            Some(6) => self.fields(ui),
+            Some(4) => self.messages(ui),
+            Some(5) => self.settings(ui),
+            Some(6) => self.buttons(ui),
+            Some(7) => self.fields(ui),
             _ => self.today(ui),
         }
     }
@@ -330,6 +370,51 @@ impl Orchard {
         });
         ui.heading("Picture of the day");
         ui.height(180.0).image("Peaches on a table", &self.photos[0]);
+    }
+
+    fn messages(&mut self, ui: &mut Ui) {
+        let p = &mut self.post;
+        ui.title("Messages");
+        ui.tabs("Messages", &mut p.folder, &["New", "From the markets", "Kept"]);
+        if p.folder > 0 || p.letters.is_empty() {
+            ui.text("Nothing here.");
+        } else {
+            let address = ui.selectable(|ui| {
+                let mut pressed = None;
+                for (who, words) in &p.letters {
+                    ui.heading(who);
+                    pressed = ui.text_with_links(words).or(pressed);
+                }
+                pressed
+            });
+            if let Some(address) = address {
+                // An app opens it here, for example with the crate `open`.
+                ui.toast(&format!("This would open {address}"));
+            }
+        }
+        ui.row(|ui| {
+            if ui.enabled(!p.letters.is_empty(), |ui| ui.icon(Icon::TRASH).button("Remove the last")) {
+                p.removed = p.letters.pop();
+                ui.toast_with("The message is removed.", "Undo");
+            }
+            if let Some(task) = &mut p.fetching {
+                ui.spinner("Looking for new ones");
+                if task.result().is_some() {
+                    p.fetching = None;
+                    ui.toast("No new messages.");
+                }
+            } else if ui.icon(Icon::REFRESH).button("Look for new ones") {
+                p.fetching = Some(ui.task(|_| std::thread::sleep(Duration::from_secs(3))));
+            }
+        });
+        if ui.toast_pressed("Undo") {
+            p.letters.extend(p.removed.take());
+        }
+        ui.slider("How loud the bell is", &mut p.bell, 0..=100);
+        ui.fold("More about the bell", &mut p.more, |ui| {
+            ui.note("From nine in the evening until six").switch("Quiet at night", &mut p.night);
+        });
+        ui.link("How markets can write to you", "https://example.com/help");
     }
 
     fn settings(&mut self, ui: &mut Ui) {

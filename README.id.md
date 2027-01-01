@@ -9,8 +9,10 @@ Dibaca "pi-ci". [English](README.md)
 Ini versi awal. Belum ada di crates.io, dan API-nya masih berubah.
 
 - Tombol dan lainnya digambar sendiri dengan CPU, jadi tidak butuh GPU.
-- Ada tombol, sakelar, kotak centang, menu pilihan, daftar, menu, dialog, gambar,
-  bilah progres, baris judul sendiri, serta kolom untuk teks, angka, dan kata sandi.
+- Ada tombol, sakelar, kotak centang, slider, menu pilihan, daftar, tab, menu, dialog,
+  pesan singkat, gambar, bilah progres, baris judul sendiri, serta kolom untuk teks,
+  angka, dan kata sandi.
+- Teks bisa dipilih dan disalin, ada tautan, dan emoji tampil berwarna.
 - Ada 43 ikon, dan bisa pakai ikon sendiri dari path SVG. Pintasan keyboard ditulis
   sesuai kebiasaan tiap sistem.
 - Bisa dipakai dengan keyboard, dan isi jendelanya bisa dibaca pembaca layar.
@@ -23,7 +25,7 @@ dihubungkan lewat accesskit.
 
 ## Coba
 
-```
+```sh
 cargo run --release --example hello
 cargo run --release --example gallery
 cargo run --release --example demo
@@ -35,7 +37,7 @@ piksel atau tampilan biasa (`--plain`). Tidak ada yang benar-benar dikirim.
 
 ## Contoh kode
 
-```rust
+```rust,no_run
 fn main() -> peechy::Result {
     let mut name = String::new();
     let mut greeting = String::new();
@@ -52,6 +54,7 @@ fn main() -> peechy::Result {
 
 Baris judul, jarak tepi, dan gulirnya sudah otomatis. Contoh lain ada di folder
 [examples](examples): pengaturan, daftar catatan, dan proses di latar belakang.
+[Panduan](docs/guide.id.md) menuntun dari jendela pertama sampai aplikasi kecil yang utuh.
 
 Data aplikasi tetap dipegang aplikasi. peechy hanya mengingat fokus, posisi
 gulir, dan kursor teks.
