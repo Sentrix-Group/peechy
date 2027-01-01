@@ -5,7 +5,7 @@ use crate::clipboard::Clipboard;
 use crate::field::Field;
 use crate::frame::Buttons;
 use crate::layout::{Extra, Flow, Gap, Page, hash};
-use crate::menu::{Lines, Menu};
+use crate::menu::{Editing, Lines, Menu};
 use crate::motion::{Glide, Part};
 use crate::overlay::{Tip, TipText};
 use crate::prose::{Block, Selected};
@@ -111,8 +111,8 @@ pub(crate) enum Kind {
 
 /// A stop for Tab.
 pub(crate) struct Stop {
-    id: Id,
-    rect: Rect,
+    pub id: Id,
+    pub rect: Rect,
     region: Option<usize>,
     pub kind: Kind,
 }
@@ -185,6 +185,8 @@ pub struct Ui {
     /// Its button that was pressed, until the screen saw it.
     pub(crate) toast_hit: Option<String>,
     pub(crate) selected: Option<Selected>,
+    /// What was chosen in the menu of a text: Ctrl with this letter.
+    pub(crate) edit: Option<(Id, char)>,
     /// The pointer was used last, and not the keyboard.
     pub(crate) pointing: bool,
 
@@ -209,6 +211,7 @@ pub struct Ui {
     pub(crate) lines: Option<Lines>,
     /// The texts that can be selected together.
     pub(crate) block: Option<Block>,
+    pub(crate) editing: Option<Editing>,
     /// A key that no widget wanted, for the shortcuts.
     pub(crate) hotkey: Option<(Key, Mods)>,
     /// A list here is a menu of the window, without a box around it.
@@ -316,6 +319,8 @@ impl Ui {
             toasts: 0,
             toast_hit: None,
             selected: None,
+            edit: None,
+            editing: None,
             block: None,
             pointing: true,
             event: None,
@@ -909,6 +914,13 @@ impl Ui {
             self.pressed = None;
             self.grab = None;
         }
+        if let Some((id, c)) = self.edit.take() {
+            self.focus = Some(id);
+            let used = (self.keyboard, self.pointing);
+            self.event(Event::Key { key: Key::Char(c), mods: Mods::CTRL, repeat: false }, screen);
+            (self.keyboard, self.pointing) = used;
+            return true;
+        }
         if self.toast_hit.is_some() {
             // It is drawn after the screen, which now gets to know it.
             self.pass(None, screen);
@@ -1037,6 +1049,7 @@ impl Ui {
         self.region = None;
         self.flow = None;
         self.block = None;
+        self.editing = None;
         self.title = None;
         self.ime = None;
         self.spots.clear();
@@ -1059,6 +1072,7 @@ impl Ui {
             self.start_frame();
         }
         screen(self);
+        self.end_text_menu();
         if self.frame {
             self.end_frame();
         }

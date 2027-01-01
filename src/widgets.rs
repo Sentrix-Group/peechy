@@ -95,7 +95,9 @@ impl Ui {
     }
 
     /// Text that a screen reader speaks by itself when it changes, such as
-    /// "Saved.". Always call it, also while there is nothing to say.
+    /// "Saved.". Always call it, also while there is nothing to say. It keeps
+    /// its line then, so that nothing below it moves when a text comes. In a
+    /// [`Ui::row`] after the button it takes no line of its own.
     pub fn status(&mut self, text: &str) {
         self.any_text(text, None, Role::Label);
         if let Some((_, node)) = self.nodes.last_mut() {

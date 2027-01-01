@@ -207,8 +207,8 @@ impl Orchard {
                 self.picked = 0.0;
                 self.status = "A new day.".into();
             }
+            ui.status(&self.status);
         });
-        ui.status(&self.status);
 
         ui.heading("Last baskets");
         ui.height(36.0 * 4.0).list("Last baskets", self.baskets.len(), &mut self.chosen, |i| {

@@ -178,7 +178,9 @@ impl Window {
         Self { themes: Box::new((light, dark)), ..self }
     }
 
-    /// A small picture before the name in the title bar.
+    /// A small picture before the name in the title bar, and for the task bar
+    /// of Windows and of Linux with X11. Best is a square of 64 pixels or more.
+    /// A Mac and Wayland take the one of the app, which its installer sets.
     pub fn icon(self, icon: Image) -> Self {
         Self { icon: Some(icon), ..self }
     }
@@ -273,6 +275,8 @@ impl<F: FnMut(&mut Ui)> App<F> {
         let old = self.place.unwrap_or(Place { w, h, at: None, maximized: false });
         // Only Windows puts a large window half outside of the screen.
         let (place, _) = fit(old, (min_w, min_h), first, &screens(events), cfg!(windows));
+        let icon = self.ui.icon.as_ref().and_then(crate::Image::square);
+        let icon = icon.and_then(|(n, data)| winit::window::Icon::from_rgba(data, n, n).ok());
         // Not visible yet: accesskit needs that, and it avoids a white flash.
         let look = winit::window::Window::default_attributes()
             .with_title(&self.name)
@@ -280,13 +284,17 @@ impl<F: FnMut(&mut Ui)> App<F> {
             .with_min_inner_size(LogicalSize::new(min_w, min_h))
             .with_decorations(false)
             .with_maximized(place.maximized)
+            .with_window_icon(icon.clone())
             .with_visible(false);
         let look = match place.at {
             Some((x, y)) => look.with_position(PhysicalPosition::new(x, y)),
             None => look,
         };
         #[cfg(windows)]
-        let look = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(look, true);
+        let look = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            look.with_undecorated_shadow(true).with_taskbar_icon(icon)
+        };
         let window = Rc::new(events.create_window(look).map_err(error)?);
         let access = accesskit_winit::Adapter::with_event_loop_proxy(events, &window, self.proxy.clone());
         let context = softbuffer::Context::new(events.owned_display_handle()).map_err(error)?;

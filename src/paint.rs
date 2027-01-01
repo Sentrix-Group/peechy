@@ -11,6 +11,8 @@ pub struct Image {
     sizes: Option<RefCell<Vec<Pixmap>>>,
 }
 
+/// The largest icon of a window. Windows says so, and X11 can refuse more.
+const ICON: u32 = 256;
 /// So many sizes of a picture are kept.
 const SIZES: usize = 3;
 
@@ -42,6 +44,30 @@ impl Image {
             [c.red(), c.green(), c.blue(), c.alpha()]
         };
         self.pixels.pixels().iter().flat_map(bytes).collect()
+    }
+
+    /// For the task bar: a square, with its width and four bytes for each
+    /// pixel. A small drawing gets larger with hard pixels, because a system
+    /// would make it soft.
+    pub(crate) fn square(&self) -> Option<(u32, Vec<u8>)> {
+        let (w, h) = self.size();
+        let most = w.max(h);
+        let small = (most > ICON).then(|| {
+            let size = |v: u32| (v * ICON / most).max(1);
+            shrink(&self.pixels, size(w), size(h))
+        });
+        let from = small.flatten();
+        let from = from.as_ref().unwrap_or(&self.pixels);
+        let k = if self.is_photo() { 1 } else { (64 / most).max(1) };
+        let (w, h) = (from.width() * k, from.height() * k);
+        let n = w.max(h);
+        let (left, top) = ((n - w) / 2, (n - h) / 2);
+        let pixel = |i: u32| {
+            let (x, y) = ((i % n).checked_sub(left)?, (i / n).checked_sub(top)?);
+            let c = from.pixel(x / k, y / k)?.demultiply();
+            Some([c.red(), c.green(), c.blue(), c.alpha()])
+        };
+        Some((n, (0..n * n).flat_map(|i| pixel(i).unwrap_or_default()).collect()))
     }
 
     /// Not a small drawing with hard pixels.
@@ -657,7 +683,8 @@ impl Painter {
         }
         let mut all = Vec::new();
         let rows = self.clip[1] as f32..self.clip[3] as f32;
-        self.text.glyphs(layout, text, (x, y), rows, color, |c, x, y| all.push((c, x, y)));
+        let columns = self.clip[0] as f32..self.clip[2] as f32;
+        self.text.glyphs(layout, text, (x, y), (rows, columns), color, |c, x, y| all.push((c, x, y)));
         for (c, x, y) in all {
             match &*c {
                 Glyph::Ink(c) => {

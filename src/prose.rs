@@ -1,9 +1,11 @@
 //! Text to read: what can be selected and copied, and links in it.
 
+use crate::field::{position, run_id};
+use crate::text::parts;
 use crate::ui::{Id, Kind, Pointer};
 use crate::{Color, Event, Rect, Ui, test::Key};
-use accesskit::{Action, Role};
-use parley::{Affinity, Cursor, Layout, Selection};
+use accesskit::{Action, Node, Role, TextSelection};
+use parley::{Affinity, BoundingBox, Cursor, Layout, Selection};
 use std::{ops::Range, rc::Rc};
 
 /// Which paragraph, and where in its text.
@@ -65,36 +67,58 @@ fn turns(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
-/// Where the addresses are in a text.
-fn find_links(text: &str) -> Vec<Range<usize>> {
-    let mut found: Vec<Range<usize>> = Vec::new();
-    for (start, _) in text.char_indices() {
-        let free = found.last().is_none_or(|l| l.end <= start);
-        let first = !text[..start].ends_with(char::is_alphanumeric);
-        let starts = |s: &&&str| text.get(start..start + s.len()).is_some_and(|t| t.eq_ignore_ascii_case(s));
-        let Some(scheme) = SCHEMES.iter().find(starts).filter(|_| free && first) else { continue };
-        let mail = *scheme == "mailto:";
+/// A screen reader hears what is selected in a block of at most so many bytes.
+const SPOKEN: usize = 100_000;
+
+/// A longer address is not a link, and after so many links the rest of a text
+/// has none. Texts can come from strangers, and every picture looks for them.
+const LONG: usize = 4096;
+const MOST: usize = 1000;
+
+/// Where the addresses are in a text. Goes over it once, whatever is in it.
+pub(crate) fn find_links(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut free = 0;
+    for (colon, _) in text.match_indices(':') {
+        if found.len() == MOST {
+            break;
+        }
+        let begins = |s: &&str| {
+            let start = colon.checked_sub(s.find(':')?).filter(|at| *at >= free)?;
+            let same = text.get(start..start + s.len())?.eq_ignore_ascii_case(s);
+            same.then_some((start, s.len()))
+        };
+        let Some((start, scheme)) = SCHEMES.iter().find_map(begins) else { continue };
         let rest = &text[start..];
+        if text[..start].ends_with(char::is_alphanumeric)
+            || !rest[scheme..].starts_with(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let mail = !rest[..scheme].ends_with('/');
         let stop = |c: char| {
             c.is_whitespace() || c.is_control() || turns(c) || "<>\"`{}|\\^".contains(c) || (mail && c == '?')
         };
         let mut link = &rest[..rest.find(stop).unwrap_or(rest.len())];
+        if link.len() > LONG {
+            free = start + link.len();
+            continue;
+        }
         // The end of a sentence is not a part of it, and a bracket only when
         // it was opened in it.
-        loop {
-            let open = |a, b| link.matches(a).count() >= link.matches(b).count();
-            link = match link.chars().last() {
-                Some('.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' | '\u{2019}' | '\u{201d}') => {
-                    &link[..link.len() - link.chars().last().map_or(0, char::len_utf8)]
-                }
-                Some(')') if !open('(', ')') => &link[..link.len() - 1],
-                Some(']') if !open('[', ']') => &link[..link.len() - 1],
+        let extra = |open, close| link.matches(close).count() as isize - link.matches(open).count() as isize;
+        let (mut round, mut square) = (extra('(', ')'), extra('[', ']'));
+        while let Some(c) = link.chars().last() {
+            match c {
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' | '\u{2019}' | '\u{201d}' => {}
+                ')' if round > 0 => round -= 1,
+                ']' if square > 0 => square -= 1,
                 _ => break,
-            };
+            }
+            link = &link[..link.len() - c.len_utf8()];
         }
-        if link[scheme.len().min(link.len())..].starts_with(char::is_alphanumeric) {
-            found.push(start..start + link.len());
-        }
+        free = start + link.len();
+        found.push(start..free);
     }
     found
 }
@@ -103,7 +127,8 @@ impl Ui {
     /// Titles and texts in here can be selected with the mouse and copied,
     /// also several together. For something to read: a message, a log, a help
     /// page. With the keyboard, Tab comes here, Ctrl+A selects all and Shift
-    /// with the arrows a part.
+    /// with the arrows a part. A right click opens a menu to copy. A screen
+    /// reader hears what is selected, up to 100 kB of text.
     ///
     /// ```no_run
     /// # let letter = "Dear Ana,";
@@ -144,19 +169,55 @@ impl Ui {
                 self.order.insert(stop, o);
             }
             self.select(id, &all);
+            self.speak(id, &all);
             // What is selected shows already where the keys go.
             if self.selected.as_ref().is_none_or(|s| s.from == s.to) {
                 self.ring(id, place.inset(-2.0));
             }
         }
         self.close_node();
+        if let Some(last) = all.last() {
+            let some = self.selected.as_ref().is_some_and(|s| s.block == id && s.from != s.to);
+            self.text_menu(id, false, some, all.len() > 1 || !last.text.is_empty());
+        }
         result
+    }
+
+    /// Tells a screen reader what is selected. For that it needs every letter,
+    /// so only while the text has the focus, and not for a very long one.
+    fn speak(&mut self, id: Id, all: &[Paragraph]) {
+        let Some(s) = self.selected.as_ref().filter(|s| s.block == id) else { return };
+        let (from, to) = (s.from, s.to);
+        if all.iter().map(|p| p.text.len()).sum::<usize>() > SPOKEN {
+            return;
+        }
+        let (mut n, mut ends) = (0, [None; 2]);
+        for (i, p) in all.iter().enumerate() {
+            let lines = self.paint.text.lines(&p.layout);
+            for (end, spot) in ends.iter_mut().zip([from, to]).filter(|e| e.1.0 == i) {
+                *end = Some(position(id, n, &lines, spot.1));
+            }
+            for (j, line) in lines.iter().enumerate() {
+                let s = self.paint.scale;
+                let place = Rect { y: (p.y + line.y) / s, h: line.h / s, ..p.place };
+                let mut run = self.text_run(line, &p.text, place, p.x, (false, false));
+                if j + 1 == lines.len() && i + 1 < all.len() {
+                    end_line(&mut run);
+                }
+                self.add_node(run_id(id, n + j), run);
+            }
+            n += lines.len();
+        }
+        if let [Some(anchor), Some(focus)] = ends {
+            self.edit_node(|n| n.set_text_selection(TextSelection { anchor, focus }));
+        }
     }
 
     /// Mouse and keys for the texts of a block.
     fn select(&mut self, id: Id, all: &[Paragraph]) {
         let mine = self.takes_keys(id);
-        if !mine && self.menu.is_none() {
+        // A menu or a dialog over it does not change it, nor what opens one.
+        if !mine && self.live() && !matches!(self.event, Some(Event::Menu)) {
             self.selected.take_if(|s| s.block == id);
         }
         let scale = self.paint.scale;
@@ -251,24 +312,17 @@ impl Ui {
             _ => return Vec::new(),
         };
         let (back, color) = (self.theme.selection, self.theme.text);
-        let boxes = self.boxes(layout, part, x, y);
-        boxes.iter().for_each(|r| self.paint.fill(*r, back));
-        boxes.into_iter().map(|r| (r, color)).collect()
+        let boxes = parts(layout, part);
+        let boxes: Vec<_> = boxes.iter().map(|b| (self.place_of(b, (x, y)), color)).collect();
+        boxes.iter().for_each(|b| self.paint.fill(b.0, back));
+        boxes
     }
 
-    /// The places of a part of a text, one for each line.
-    fn boxes(&self, layout: &Layout<()>, part: Range<usize>, x: f32, y: f32) -> Vec<Rect> {
-        if part.is_empty() {
-            return Vec::new();
-        }
+    /// Where a part of a text that is drawn at `x` and `y` is in the window.
+    fn place_of(&self, b: &BoundingBox, (x, y): (f32, f32)) -> Rect {
         let s = self.paint.scale;
-        let end = |i, side| Cursor::from_byte_index(layout, i, side);
-        let all = Selection::new(end(part.start, Affinity::Downstream), end(part.end, Affinity::Upstream));
-        let place = |b: parley::BoundingBox| {
-            let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
-            Rect::new((x + b.x0 as f32) / s, (y + b.y0 as f32) / s, w / s, h / s)
-        };
-        all.geometry(layout).into_iter().map(|(b, _)| place(b)).collect()
+        let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
+        Rect::new((x + b.x0 as f32) / s, (y + b.y0 as f32) / s, w / s, h / s)
     }
 
     /// Text that leads to an address. Gives the address when it was just
@@ -294,7 +348,8 @@ impl Ui {
 
     /// Like [`Ui::text`], and the addresses in it can be pressed. Gives the
     /// one that was. For messages and notes: what it finds begins with
-    /// `https://`, `http://` or `mailto:`, and nothing else is a link.
+    /// `https://`, `http://` or `mailto:`, and nothing else is a link. That
+    /// goes for the first 1000, and for addresses up to 4096 bytes.
     ///
     /// ```no_run
     /// # let message = "The map is on https://example.com/map.";
@@ -315,27 +370,29 @@ impl Ui {
         &mut self,
         layout: &Rc<Layout<()>>,
         text: &str,
-        (x, y): (f32, f32),
+        at: (f32, f32),
         address: &str,
     ) -> (Vec<(Rect, Color)>, Option<Range<usize>>) {
-        let whole = (!address.is_empty()).then_some(0..text.len());
-        let found = if address.is_empty() { find_links(text) } else { Vec::new() };
+        let found = match address {
+            "" => self.paint.text.links(layout, text),
+            _ => Rc::new([(0..text.len(), parts(layout, 0..text.len()))]),
+        };
         let (mut marks, mut pressed) = (Vec::new(), None);
-        for part in whole.into_iter().chain(found) {
+        let color = self.theme.link_on(self.behind);
+        for (part, boxes) in found.iter() {
             let words = &text[part.clone()];
             let address = if address.is_empty() { words } else { address };
             let id = self.id("link", address);
-            let boxes = self.boxes(layout, part.clone(), x, y);
+            let boxes: Vec<_> = boxes.iter().map(|b| self.place_of(b, at)).collect();
             let Some(first) = boxes.first().copied() else { continue };
             for r in &boxes {
                 self.spot(id, *r, Some(id), Pointer::Hand);
             }
             self.focusable(id, first, Kind::Button);
             if self.activated(id) {
-                pressed = Some(part);
+                pressed = Some(part.clone());
             }
             let hover = self.hover == Some(id) && !self.disabled;
-            let color = self.theme.link_on(self.behind);
             let color = if hover { color.with(self.theme.text, 0.35) } else { color };
             let hair = self.paint.hair();
             for r in &boxes {
@@ -347,7 +404,7 @@ impl Ui {
                     self.paint.round(r.inset(-3.0), radius, Some(2.0), self.theme.focus);
                 }
             }
-            marks.extend(boxes.iter().map(|r| (*r, color)));
+            marks.extend(boxes.iter().filter(|r| r.intersect(self.clip).h > 0.0).map(|r| (*r, color)));
             let mut node = self.node(Role::Link, words, first);
             node.set_url(address);
             if self.disabled {
@@ -366,6 +423,21 @@ impl Ui {
         }
         (marks, pressed)
     }
+}
+
+/// A paragraph ends with a line break, as it does when it is copied.
+fn end_line(run: &mut Node) {
+    let add = |old: &[f32], new: f32| old.iter().copied().chain([new]).collect::<Vec<_>>();
+    let places = run.character_positions().unwrap_or_default();
+    let wide = run.character_widths().unwrap_or_default();
+    let end = places.last().zip(wide.last()).map_or(0.0, |(x, w)| x + w);
+    let (places, wide) = (add(places, end), add(wide, 0.0));
+    let lengths: Vec<u8> = run.character_lengths().iter().copied().chain([1]).collect();
+    let text = format!("{}\n", run.value().unwrap_or_default());
+    run.set_value(text);
+    run.set_character_lengths(lengths);
+    run.set_character_positions(places);
+    run.set_character_widths(wide);
 }
 
 /// Where a key with Shift brings the end of a selection.
@@ -431,6 +503,20 @@ mod tests {
             assert_eq!(found, links, "{text}");
             assert!(found.iter().all(|l| is_safe(l)), "{text}");
         }
+    }
+
+    #[test]
+    fn long_and_hostile_texts_have_few_links() {
+        let long = |n| format!("https://a.id/{}", "x".repeat(n));
+        assert_eq!(find_links(&long(LONG - 13)).len(), 1);
+        assert!(find_links(&long(LONG)).is_empty());
+        // What comes after it still counts.
+        assert_eq!(find_links(&(long(LONG) + ".http://a.id http://b.id")).len(), 1);
+        assert_eq!(find_links(&"http://a.id ".repeat(MOST * 2)).len(), MOST);
+        let closed = format!("https://a.id/({}", ")".repeat(100_000));
+        assert_eq!(find_links(&closed), []);
+        let closed = format!("https://a.id/({}", ")".repeat(3000));
+        assert_eq!(&closed[find_links(&closed)[0].clone()], "https://a.id/()");
     }
 
     #[test]

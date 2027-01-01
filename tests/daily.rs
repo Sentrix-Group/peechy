@@ -98,6 +98,127 @@ fn a_text_that_gets_shorter_does_not_break_a_selection() {
     assert_eq!(t.clipboard(), "One");
 }
 
+#[test]
+fn a_right_click_copies_what_is_selected() {
+    let mut t = Test::new(0, |s: &mut u32, ui| {
+        ui.selectable(|ui| *s += u32::from(ui.text_with_links("See https://a.example now").is_some()));
+        ui.button("After");
+    });
+    // Nothing is selected yet. This is on the link.
+    t.right_click("https://a.example");
+    assert!(!t.enabled("Copy") && !t.has("Paste"));
+    assert!(t.shortcut("Copy").ends_with('C'));
+    t.click("Select all");
+    t.right_click("https://a.example");
+    t.click("Copy");
+    assert_eq!(t.clipboard(), "See https://a.example now");
+    // It is still selected, and a menu that closes leaves it so.
+    t.set_clipboard("");
+    t.right_click("https://a.example");
+    t.key(Key::Escape, NONE);
+    t.right_click("https://a.example");
+    t.move_to(700.0, 500.0);
+    t.press();
+    t.right_click("https://a.example");
+    assert!(t.enabled("Copy"));
+    t.key(Key::Down, NONE);
+    t.key(Key::Enter, NONE);
+    assert_eq!((t.clipboard().len(), t.state), (25, 0));
+}
+
+#[test]
+fn a_field_has_a_menu_to_cut_copy_and_paste() {
+    let mut t = Test::new((String::from("peach"), 0), |s: &mut (String, u32), ui| {
+        s.1 += u32::from(ui.text_field("Name", &mut s.0));
+        ui.button("After");
+    });
+    t.right_click("Name");
+    assert!(!t.enabled("Cut") && !t.enabled("Copy") && t.enabled("Paste"));
+    t.click("Select all");
+    t.right_click("Name");
+    t.click("Copy");
+    assert_eq!((t.clipboard().as_str(), t.state.0.as_str()), ("peach", "peach"));
+    t.right_click("Name");
+    t.click("Cut");
+    assert_eq!((t.state.0.as_str(), t.state.1, t.focus().as_str()), ("", 1, "Name"));
+    t.key(Key::Menu, NONE);
+    t.click("Paste");
+    assert_eq!((t.state.0.as_str(), t.state.1), ("peach", 2));
+    // It is a step like any other.
+    t.key(Key::Char('z'), CTRL);
+    assert_eq!(t.state.0, "");
+    // The last one on the page has it too, and the button after it does not.
+    t.right_click("After");
+    assert!(!t.has("Paste"));
+}
+
+#[test]
+fn a_hidden_password_is_not_copied_from_its_menu() {
+    let mut t = Test::new(String::from("secret"), |s: &mut String, ui| _ = ui.password("Password", s));
+    t.right_click("Password");
+    t.click("Select all");
+    t.right_click("Password");
+    assert!(!t.enabled("Cut") && !t.enabled("Copy"));
+    t.key(Key::Escape, NONE);
+    t.click("Show");
+    t.right_click("Password");
+    t.click("Select all");
+    t.right_click("Password");
+    t.click("Copy");
+    assert_eq!(t.clipboard(), "secret");
+}
+
+#[test]
+fn the_app_adds_to_the_menu_of_a_field() {
+    type S = (String, String, Option<Image>);
+    let mut t = Test::new(S::default(), |s: &mut S, ui| {
+        ui.search("Find", &mut s.0);
+        ui.context_menu(|ui| {
+            if ui.button("Clear all") {
+                s.0.clear();
+            }
+        });
+        ui.dialog("New", |ui| {
+            ui.text_field("Title", &mut s.1);
+        });
+        if ui.button("Picture") || ui.pressed("Ctrl+V") {
+            s.2 = ui.paste_image();
+        }
+    });
+    t.set_clipboard("fig");
+    t.right_click("Title");
+    t.click("Paste");
+    assert_eq!(t.state.1, "fig");
+
+    let mut t = Test::new(S::default(), |s: &mut S, ui| {
+        ui.search("Find", &mut s.0);
+        ui.context_menu(|ui| {
+            if ui.button("Clear all") {
+                s.0.clear();
+            }
+        });
+        if ui.button("Picture") {
+            ui.copy_image(&Image::from_rgba(1, 1, &[1, 2, 3, 255]).unwrap());
+        }
+        if ui.pressed("Ctrl+V") {
+            s.2 = ui.paste_image();
+        }
+    });
+    t.set_clipboard("fig");
+    t.right_click("Find");
+    assert!(t.has("Cut") && t.has("Clear all"));
+    t.click("Paste");
+    assert_eq!(t.state.0, "fig");
+    t.right_click("Find");
+    t.click("Clear all");
+    assert_eq!(t.state.0, "");
+    // A picture is for the app, also from the menu.
+    t.click("Picture");
+    t.right_click("Find");
+    t.click("Paste");
+    assert!(t.state.2.is_some());
+}
+
 // ---- Links ---------------------------------------------------------------
 
 #[test]

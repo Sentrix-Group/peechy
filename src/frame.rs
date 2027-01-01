@@ -66,6 +66,14 @@ pub struct Words {
     pub less: String,
     /// The button that makes a number larger.
     pub more: String,
+    /// In the menu of a text field.
+    pub cut: String,
+    /// In the menu of a text field, and of text that can be selected.
+    pub copy: String,
+    /// In the menu of a text field.
+    pub paste: String,
+    /// In the same menus as `copy`.
+    pub select_all: String,
     /// Between a number and its decimals. Both a point and a comma can be
     /// typed.
     pub decimal: char,
@@ -78,8 +86,24 @@ impl Default for Words {
         let [minimize, maximize, restore, close] =
             ["Minimize", "Maximize", "Restore", "Close"].map(str::to_owned);
         let [show, hide, clear, less, more] = ["Show", "Hide", "Clear", "Less", "More"].map(str::to_owned);
-        let keys = Vec::new();
-        Self { minimize, maximize, restore, close, show, hide, clear, less, more, decimal: '.', keys }
+        let [cut, copy, paste, select_all] = ["Cut", "Copy", "Paste", "Select all"].map(str::to_owned);
+        Self {
+            minimize,
+            maximize,
+            restore,
+            close,
+            show,
+            hide,
+            clear,
+            less,
+            more,
+            cut,
+            copy,
+            paste,
+            select_all,
+            decimal: '.',
+            keys: Vec::new(),
+        }
     }
 }
 

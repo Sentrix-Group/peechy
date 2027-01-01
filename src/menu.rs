@@ -82,6 +82,19 @@ pub(crate) struct Lines {
     chosen: Option<(Vec<usize>, String)>,
 }
 
+/// The text that was just added, for its own lines in a menu.
+pub(crate) struct Editing {
+    owner: Id,
+    inside: Option<Id>,
+    clip: Rect,
+    /// It can be changed.
+    field: bool,
+    /// Something is selected that can be copied.
+    some: bool,
+    /// It has text.
+    any: bool,
+}
+
 fn item_id(level: Id, i: usize) -> Id {
     NodeId(level.0.wrapping_add(1 + i as u64))
 }
@@ -245,10 +258,19 @@ impl Ui {
     /// ```
     ///
     /// A [`Ui::shortcut`] in it works while the widget has the focus.
+    ///
+    /// Text fields and [`Ui::selectable`] have a menu already, to copy and
+    /// paste. What is in `body` comes below that.
     pub fn context_menu(&mut self, body: impl FnOnce(&mut Ui)) {
-        let Some((owner, node)) = self.nodes.last_mut() else { return };
+        if self.lines.is_some() {
+            return;
+        }
+        let editing = self.editing.take();
+        // A field can have buttons after it that belong to it.
+        let owner = editing.as_ref().map(|e| e.owner).or(self.nodes.last().map(|n| n.0));
+        let Some((owner, node)) = self.nodes.iter_mut().rev().find(|n| Some(n.0) == owner) else { return };
         let owner = *owner;
-        if node.is_disabled() || self.lines.is_some() {
+        if node.is_disabled() {
             return;
         }
         node.add_action(Action::ShowContextMenu);
@@ -271,10 +293,64 @@ impl Ui {
             if let Some((x, y)) = at {
                 let by_key = !matches!(self.event.take(), Some(Event::Menu));
                 self.menu = Some(Menu::new(owner, Place::At(x, y), &name, by_key));
+                if editing.is_some() {
+                    // It can have opened on a link in the text.
+                    self.focus = Some(owner);
+                }
             }
         }
         let keys = self.takes_keys(owner);
-        self.run_menu(owner, keys, body);
+        self.run_menu(owner, keys, |ui| {
+            if let Some(e) = editing {
+                ui.edit_lines(&e);
+                ui.separator();
+            }
+            body(ui);
+            // Nothing came below it.
+            let lines = ui.lines.as_mut().and_then(|l| l.stack.last_mut());
+            _ = lines.and_then(|l| l.pop_if(|l| l.rule));
+        });
+    }
+
+    /// The text that was just added gets a menu. The app can add to it until
+    /// the next widget comes.
+    pub(crate) fn text_menu(&mut self, owner: Id, field: bool, some: bool, any: bool) {
+        let can = self.live() || (self.menu_of(owner) && !self.disabled);
+        if can && self.lines.is_none() {
+            self.editing = Some(Editing { owner, inside: self.inside, clip: self.clip, field, some, any });
+        }
+    }
+
+    /// The menu of a text, when the app added nothing to it.
+    pub(crate) fn end_text_menu(&mut self) {
+        let Some(e) = &self.editing else { return };
+        let inside = std::mem::replace(&mut self.inside, e.inside);
+        let clip = std::mem::replace(&mut self.clip, e.clip);
+        let disabled = std::mem::take(&mut self.disabled);
+        let (next, now) = (std::mem::take(&mut self.next), std::mem::take(&mut self.now));
+        self.context_menu(|_| {});
+        (self.inside, self.clip, self.disabled, self.next, self.now) = (inside, clip, disabled, next, now);
+    }
+
+    /// Each does the same as its keys, which the text gets after this.
+    fn edit_lines(&mut self, e: &Editing) {
+        let w = &self.words;
+        let all = [
+            (w.cut.clone(), 'x', e.some, e.field),
+            (w.copy.clone(), 'c', e.some, true),
+            (w.paste.clone(), 'v', true, e.field),
+            (w.select_all.clone(), 'a', e.any, true),
+        ];
+        for (name, c, on, _) in all.into_iter().filter(|l| l.3) {
+            if self.enabled(on, |ui| ui.menu_line(&name, None)) {
+                self.edit = Some((e.owner, c));
+            }
+            let keys = self.control(c);
+            // Only to show. As a shortcut they would take keys from the app.
+            if let Some(l) = self.lines.as_mut().and_then(|l| l.stack.last_mut()).and_then(|l| l.last_mut()) {
+                l.keys = keys;
+            }
+        }
     }
 
     /// A button that opens a menu. In a menu it is a line that opens another

@@ -16,6 +16,8 @@ cd notes
 cargo add peechy --git https://github.com/Sentrix-Group/peechy
 ```
 
+Butuh Rust 1.96 atau yang lebih baru. Ganti seluruh isi `src/main.rs` dengan ini:
+
 ```rust,no_run
 fn main() -> peechy::Result {
     peechy::run("Halo", |ui| {
@@ -24,6 +26,20 @@ fn main() -> peechy::Result {
     })
 }
 ```
+
+Jalankan dengan `cargo run`. Build pertama makan waktu beberapa menit, berikutnya
+hanya hitungan detik. Semua contoh di sini program utuh, jadi bisa langsung
+ditaruh di `src/main.rs` seperti yang ini.
+
+Build untuk coba-coba menggambar dengan lambat. Kalau terasa mengganggu, tambahkan ini
+ke `Cargo.toml`. Build pertamanya jadi kira-kira dua kali lebih lama:
+
+```toml
+[profile.dev]
+opt-level = 1
+```
+
+Yang paling cepat `cargo run --release`, dan itu yang dibagikan ke orang lain.
 
 Fungsimu dipanggil setiap kali jendela digambar dan setiap ada kejadian, misalnya
 klik. Setiap kali dipanggil, semua komponen disebut lagi dari atas ke bawah. Jadi
@@ -182,8 +198,8 @@ sendiri bisa minta layar digambar ulang lewat `ui.waker()`.
 
 ## Teks dari orang lain
 
-Dengan `ui.selectable`, teks bisa dipilih dan disalin. `ui.text_with_links` mencari
-alamat di dalam teks:
+Dengan `ui.selectable`, teks bisa dipilih dan disalin, juga lewat klik kanan.
+`ui.text_with_links` mencari alamat di dalam teks:
 
 ```rust,no_run
 fn open(address: &str) {
@@ -208,10 +224,14 @@ peechy tidak membuka apa pun sendiri. Yang diberikan hanya alamat yang diawali
 `https://`, `http://`, atau `mailto:`, karena teksnya bisa datang dari orang tak dikenal.
 Untuk membukanya di browser ada crate [open](https://docs.rs/open).
 
+Teks yang sangat panjang makan waktu sekali, saat pertama ditampilkan: sekitar setengah
+detik untuk satu megabyte. Kalau teks sepanjang itu bisa masuk, tampilkan sebagian saja.
+
 ## Aplikasi kecil yang utuh
 
 Daftar belanja. Isi daftar dan letak jendelanya disimpan di dua berkas. Saat ditutup
-tidak ada pertanyaan, karena semuanya sudah tersimpan.
+tidak ada pertanyaan, karena semuanya sudah tersimpan. Keduanya ada di folder baru
+bernama `belanja`, di tempat aplikasinya dijalankan.
 
 ```rust,no_run
 use peechy::{Icon, Item, Ui, Window};
@@ -278,22 +298,29 @@ fn main() -> peechy::Result {
 
 ## Tes
 
-Tes memakai layar seperti orang memakainya, tanpa membuka jendela:
+Tes memakai layar seperti orang memakainya, tanpa membuka jendela. Taruh ini di berkas
+baru `tests/names.rs`, lalu jalankan dengan `cargo test`:
 
-```rust
+```rust,test_harness
 use peechy::test::{Key, Mods, Test};
 
-let mut t = Test::new(vec![], |names: &mut Vec<String>, ui| {
-    if ui.shortcut("Ctrl+N").button("Tambah") {
-        names.push("Ana".into());
-    }
-    ui.text(&format!("{} nama", names.len()));
-});
-t.click("Tambah");
-t.key(Key::Char('n'), Mods::CTRL);
-assert_eq!(t.state.len(), 2);
-assert!(t.has("2 nama"));
+#[test]
+fn a_name_is_added() {
+    let mut t = Test::new(vec![], |names: &mut Vec<String>, ui| {
+        if ui.shortcut("Ctrl+N").button("Tambah") {
+            names.push("Ana".into());
+        }
+        ui.text(&format!("{} nama", names.len()));
+    });
+    t.click("Tambah");
+    t.key(Key::Char('n'), Mods::CTRL);
+    assert_eq!(t.state.len(), 2);
+    assert!(t.has("2 nama"));
+}
 ```
+
+Untuk mengetes layar aplikasimu sendiri, tulis layarnya sebagai fungsi yang menerima data
+dan `ui`, seperti `App::screen` di atas, lalu taruh tesnya di berkas yang sama.
 
 ## Urusan sistem
 

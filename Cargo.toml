@@ -2,6 +2,8 @@
 name = "peechy"
 version = "0.0.0"
 edition = "2024"
+# The one parley needs.
+rust-version = "1.96"
 description = "An early sample of a desktop UI library in pure Rust"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Sentrix-Group/peechy"

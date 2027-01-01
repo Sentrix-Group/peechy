@@ -1,9 +1,11 @@
 //! Shaping with parley, and glyph pictures made from the font outlines.
 
 use crate::Theme;
+use crate::field::{Line, lines_of};
 use parley::{
-    FontContext, FontFamily, FontFamilyName, FontVariation, FontWeight, GenericFamily, Layout, LayoutContext,
-    LineHeight, StyleProperty, setting::Tag,
+    Affinity, BoundingBox, Cursor, FontContext, FontFamily, FontFamilyName, FontVariation, FontWeight,
+    GenericFamily, Layout, LayoutContext, LineHeight, OverflowWrap, Selection, StyleProperty, TextWrapMode,
+    setting::Tag,
 };
 use skrifa::{
     GlyphId, MetadataProvider,
@@ -103,6 +105,12 @@ pub(crate) enum Glyph {
     Picture(Picture),
 }
 
+/// Every link in a text, with a box for each of its lines.
+pub(crate) type Links = Rc<[(Range<usize>, Vec<BoundingBox>)]>;
+
+/// Something that was found in a layout.
+type Kept<T> = HashMap<*const Layout<()>, (Rc<Layout<()>>, T)>;
+
 type LayoutKey = (String, u32, u32, u32, u32, bool);
 /// Font, place in the font file, glyph, size, part of a pixel to the right,
 /// the axes of a variable font, and the colour when the glyph may need it.
@@ -120,11 +128,19 @@ pub(crate) struct Text {
     /// Height of a capital letter, for a font size of 1.
     caps: HashMap<(u64, u32), f32>,
     ready: HashMap<LayoutKey, Rc<Layout<()>>>,
+    /// The links in a layout, by where it is in memory. It stays there, because
+    /// this keeps it too.
+    links: Kept<Links>,
+    /// The same for its letters, when a screen reader needs them.
+    lines: Kept<Rc<Vec<Line>>>,
     glyphs: HashMap<GlyphKey, Option<Rc<Glyph>>>,
     /// Fonts that have glyphs with colours.
     colours: HashMap<(u64, u32), bool>,
     hints: Hints,
 }
+
+/// So many signs without a width are drawn on top of each other.
+const HEAP: u32 = 50;
 
 /// Glyphs are placed on a quarter of a pixel.
 const STEPS: f32 = 4.0;
@@ -159,6 +175,8 @@ impl Text {
             airy: !theme.pixel,
             caps: HashMap::new(),
             ready: HashMap::new(),
+            links: HashMap::new(),
+            lines: HashMap::new(),
             glyphs: HashMap::new(),
             colours: HashMap::new(),
             hints: HashMap::new(),
@@ -208,6 +226,37 @@ impl Text {
         if let Some(l) = self.ready.get(&key) {
             return l.clone();
         }
+        let mut l = self.build(text, style, scale, w);
+        if let Some(text) = without_heaps(text, &l) {
+            l = self.build(&text, style, scale, w);
+        }
+        if self.ready.len() > 1000 {
+            self.ready.clear();
+            self.links.clear();
+            self.lines.clear();
+        }
+        let l = Rc::new(l);
+        self.ready.insert(key, l.clone());
+        l
+    }
+
+    /// The addresses in a text and their places in the layout, in pixels. Kept
+    /// for the next picture.
+    pub fn links(&mut self, layout: &Rc<Layout<()>>, text: &str) -> Links {
+        let new = || {
+            let find = |link: Range<usize>| (link.clone(), parts(layout, link));
+            (layout.clone(), crate::prose::find_links(text).into_iter().map(find).collect())
+        };
+        self.links.entry(Rc::as_ptr(layout)).or_insert_with(new).1.clone()
+    }
+
+    /// The lines and letters in a layout. Kept for the next picture.
+    pub fn lines(&mut self, layout: &Rc<Layout<()>>) -> Rc<Vec<Line>> {
+        let new = || (layout.clone(), Rc::new(lines_of(layout)));
+        self.lines.entry(Rc::as_ptr(layout)).or_insert_with(new).1.clone()
+    }
+
+    fn build(&mut self, text: &str, style: &Style, scale: f32, w: Option<f32>) -> Layout<()> {
         let (family, height) = (self.family(), self.line_height(style.size));
         let mut b = self.layouts.ranged_builder(&mut self.fonts, text, scale, true);
         b.push_default(family);
@@ -217,6 +266,15 @@ impl Text {
         b.push_default(StyleProperty::FontVariations((&optical(style.size)).into()));
         if style.tabular {
             b.push_default(parley::FontFeatures::from("\"tnum\""));
+        }
+        // A long word goes on in the next line, and an address does not end
+        // one right after `https://`.
+        b.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+        if w.is_some() {
+            for link in crate::prose::find_links(text) {
+                let scheme = text[link.clone()].find("//").map_or(0, |i| i + 2);
+                b.push(StyleProperty::TextWrapMode(TextWrapMode::NoWrap), link.start..link.start + scheme);
+            }
         }
         // Many fonts have a heart or a sun too, without colours.
         for part in emoji(text) {
@@ -228,22 +286,17 @@ impl Text {
         }
         let mut l = b.build(text);
         l.break_all_lines(w.map(|w| w * scale));
-        if self.ready.len() > 1000 {
-            self.ready.clear();
-        }
-        let l = Rc::new(l);
-        self.ready.insert(key, l.clone());
         l
     }
 
-    /// Calls `put` with every glyph and the pixel it belongs at. Lines
-    /// outside of `rows` are left out.
+    /// Calls `put` with every glyph and the pixel it belongs at. What is
+    /// outside of `rows` and `columns` is left out.
     pub fn glyphs(
         &mut self,
         layout: &Layout<()>,
         text: &str,
         (x, y): (f32, f32),
-        rows: Range<f32>,
+        (rows, columns): (Range<f32>, Range<f32>),
         color: crate::Color,
         mut put: impl FnMut(Rc<Glyph>, i32, i32),
     ) {
@@ -277,7 +330,18 @@ impl Text {
                         .is_ok_and(|f| crate::emoji::has_colours(&f))
                 });
                 let ink = colours.then_some(color);
+                // Accents on accents, thousands of them, are not for reading.
+                let mut heap = 0;
                 for g in glyphs.positioned_glyphs() {
+                    heap = if g.advance == 0.0 { heap + 1 } else { 0 };
+                    if heap > HEAP {
+                        continue;
+                    }
+                    // A letter can be wider than its place.
+                    let room = g.advance.abs() + 2.0 * size;
+                    if x + g.x + room < columns.start || x + g.x - room > columns.end {
+                        continue;
+                    }
                     if g.id == 0 && tabs.iter().any(|t| (t - g.x).abs() < 0.5) {
                         continue;
                     }
@@ -298,6 +362,20 @@ impl Text {
     }
 }
 
+/// The places of a part of a text, one for each line.
+pub(crate) fn parts(layout: &Layout<()>, part: Range<usize>) -> Vec<BoundingBox> {
+    if part.is_empty() {
+        return Vec::new();
+    }
+    let end = |i, side| Cursor::from_byte_index(layout, i, side);
+    let all = Selection::new(end(part.start, Affinity::Downstream), end(part.end, Affinity::Upstream));
+    all.geometry(layout).into_iter().map(|b| b.0).collect()
+}
+
+/// Looks for so many groups of emoji in a text. parley cannot have more than
+/// 65535 changes of style, and gets slow long before that.
+const EMOJI: usize = 1000;
+
 /// Where a text has emoji that want to be in colour.
 fn emoji(text: &str) -> Vec<Range<usize>> {
     let mut all: Vec<Range<usize>> = Vec::new();
@@ -316,8 +394,41 @@ fn emoji(text: &str) -> Vec<Range<usize>> {
             _ => {}
         }
         joined = c == '\u{200d}';
+        if all.len() > EMOJI {
+            break;
+        }
     }
     all
+}
+
+/// A letter with so many bytes of accents is not for reading.
+const ACCENTS: usize = 200;
+
+/// The text without the accents that are too many, when there are. parley gets
+/// very slow with thousands on one letter. Signs that nobody sees take their
+/// place, as long as they were, so every letter stays at its index.
+fn without_heaps(text: &str, layout: &Layout<()>) -> Option<String> {
+    if text.len() <= ACCENTS || text.is_ascii() {
+        return None;
+    }
+    let letters = layout.lines().flat_map(|l| l.runs()).flat_map(|r| r.clusters()).map(|c| c.text_range());
+    let mut heaps: Vec<Range<usize>> = letters.filter(|r| r.len() > ACCENTS).collect();
+    heaps.sort_by_key(|r| r.start);
+    let (mut new, mut done) = (String::new(), 0);
+    for heap in heaps {
+        for (i, c) in text[heap.clone()].char_indices().filter(|(i, _)| *i >= ACCENTS) {
+            let same = match c.len_utf8() {
+                2 => '\u{ad}',
+                3 => '\u{2060}',
+                4 => '\u{1bca0}',
+                _ => c,
+            };
+            new.push_str(&text[done..heap.start + i]);
+            new.push(same);
+            done = heap.start + i + c.len_utf8();
+        }
+    }
+    (done > 0).then(|| new + &text[done..])
 }
 
 fn is_emoji(c: char) -> bool {

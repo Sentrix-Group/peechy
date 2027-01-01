@@ -16,6 +16,8 @@ cd notes
 cargo add peechy --git https://github.com/Sentrix-Group/peechy
 ```
 
+It needs Rust 1.96 or newer. Put this in `src/main.rs`, in place of what is there:
+
 ```rust,no_run
 fn main() -> peechy::Result {
     peechy::run("Hello", |ui| {
@@ -24,6 +26,20 @@ fn main() -> peechy::Result {
     })
 }
 ```
+
+Start it with `cargo run`. The first build takes some minutes, and later ones
+seconds. All examples here are whole programs, so each can go in `src/main.rs`
+like this one.
+
+A build for trying things out draws slowly. When that is in your way, add this to
+`Cargo.toml`. The first build then takes about twice as long:
+
+```toml
+[profile.dev]
+opt-level = 1
+```
+
+`cargo run --release` is the fastest, and what you give to others.
 
 peechy calls your function for every picture and for every event, such as a click.
 Each time it names all widgets from top to bottom. So it has to be quick.
@@ -179,7 +195,8 @@ can ask for a new picture with `ui.waker()`.
 
 ## Text from others
 
-`ui.selectable` lets people select and copy. `ui.text_with_links` finds addresses:
+`ui.selectable` lets people select and copy, also with a right click.
+`ui.text_with_links` finds addresses:
 
 ```rust,no_run
 fn open(address: &str) {
@@ -204,10 +221,14 @@ peechy opens nothing itself. It only gives addresses that begin with `https://`,
 `http://` or `mailto:`, because text can come from strangers. The crate
 [open](https://docs.rs/open) hands them to the browser.
 
+A very long text costs time once, when it is first shown: about half a second for a
+megabyte. When such texts can come in, show only a part.
+
 ## A small real app
 
 A shopping list. It keeps its lines and the place of its window in two files, and
-asks nothing when it closes, because everything is saved already.
+asks nothing when it closes, because everything is saved already. Both files are in a
+new folder `shopping`, in the folder where you start it.
 
 ```rust,no_run
 use peechy::{Icon, Item, Ui, Window};
@@ -274,22 +295,29 @@ fn main() -> peechy::Result {
 
 ## Test it
 
-A test uses the screen as a person would, without a window:
+A test uses the screen as a person would, without a window. Put this in a new file
+`tests/names.rs`, and start it with `cargo test`:
 
-```rust
+```rust,test_harness
 use peechy::test::{Key, Mods, Test};
 
-let mut t = Test::new(vec![], |names: &mut Vec<String>, ui| {
-    if ui.shortcut("Ctrl+N").button("Add") {
-        names.push("Ana".into());
-    }
-    ui.text(&format!("{} names", names.len()));
-});
-t.click("Add");
-t.key(Key::Char('n'), Mods::CTRL);
-assert_eq!(t.state.len(), 2);
-assert!(t.has("2 names"));
+#[test]
+fn a_name_is_added() {
+    let mut t = Test::new(vec![], |names: &mut Vec<String>, ui| {
+        if ui.shortcut("Ctrl+N").button("Add") {
+            names.push("Ana".into());
+        }
+        ui.text(&format!("{} names", names.len()));
+    });
+    t.click("Add");
+    t.key(Key::Char('n'), Mods::CTRL);
+    assert_eq!(t.state.len(), 2);
+    assert!(t.has("2 names"));
+}
 ```
+
+To test a screen of your app, write it as a function that gets its state and `ui`, as
+`App::screen` above, and put the test in the same file.
 
 ## What the system does
 

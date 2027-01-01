@@ -9,7 +9,7 @@ use crate::{
     Event, Icon, Rect, Style, Theme, Ui,
     test::{Key, Mods},
 };
-use accesskit::{Action, ActionData, NodeId, Role, TextDirection, TextPosition, TextSelection};
+use accesskit::{Action, ActionData, Node, NodeId, Role, TextDirection, TextPosition, TextSelection};
 use parley::{
     Affinity, Cursor, FontVariations, Generation, OverflowWrap, PlainEditor, PlainEditorDriver, StyleProperty,
 };
@@ -663,7 +663,8 @@ impl Ui {
         show: bool,
     ) {
         let t = self.theme.clone();
-        let focused = self.has_focus(id);
+        // Its menu has the keys, and it still shows what is selected.
+        let focused = self.has_focus(id) || (self.active && self.menu_of(id));
         let s = self.paint.scale;
         let dots = field.dots();
         let Some(layout) = field.editor.try_layout() else { return };
@@ -748,7 +749,7 @@ impl Ui {
                 }
             }
             // An input method would show what is hidden.
-            if field.sort != Sort::Password {
+            if field.sort != Sort::Password && self.has_focus(id) {
                 self.ime = Some(place(editor.ime_cursor_area()).intersect(self.window()));
             }
         }
@@ -760,6 +761,8 @@ impl Ui {
         }
         self.close_node();
         self.field_ring(id, r);
+        let some = field.editor.selected_text().is_some() && !field.hidden();
+        self.text_menu(id, true, some, !field.editor.raw_text().is_empty());
     }
 
     /// The field, with a part for every line in it. Leaves the node open.
@@ -789,11 +792,7 @@ impl Ui {
         if !hint.is_empty() {
             node.set_placeholder(hint);
         }
-        let at = |byte: usize| {
-            let i = lines.partition_point(|l| l.range.end <= byte).min(lines.len().saturating_sub(1));
-            let letters = lines.get(i).map_or(&[][..], |l| &l.letters);
-            TextPosition { node: run_id(id, i), character_index: letters.partition_point(|l| l.start < byte) }
-        };
+        let at = |byte: usize| position(id, 0, &lines, byte);
         let selection = editor.raw_selection();
         node.set_text_selection(TextSelection {
             anchor: at(selection.anchor().index()),
@@ -806,26 +805,41 @@ impl Ui {
                 true => Rect::new(inner.x, (top + line.y) / s, inner.w, line.h / s),
                 false => inner,
             };
-            let mut run = self.node(Role::TextRun, "", place);
-            let letters = &line.letters;
-            run.set_value(masked(&editor.raw_text()[line.range.clone()], letters.len()));
-            run.set_text_direction(TextDirection::LeftToRight);
-            // A dot has three bytes.
-            let size = |l: &Letter| if secret { 3 } else { l.end - l.start };
-            let lengths = letters.iter().map(|l| u8::try_from(size(l)).unwrap_or(u8::MAX));
-            run.set_character_lengths(lengths.collect::<Vec<_>>());
-            let hidden = field.hidden();
-            let places = letters.iter().enumerate().map(|(i, l)| {
-                let x = if hidden { i as f32 * DOT * s } else { l.x };
-                (left + x) / s - inner.x
-            });
-            run.set_character_positions(places.collect::<Vec<_>>());
-            let wide = |l: &Letter| if hidden { DOT } else { l.w / s };
-            run.set_character_widths(letters.iter().map(wide).collect::<Vec<_>>());
-            let words = letters.iter().enumerate().filter(|(_, l)| l.word && !secret);
-            run.set_word_starts(words.filter_map(|(i, _)| u8::try_from(i).ok()).collect::<Vec<_>>());
+            let run = self.text_run(line, editor.raw_text(), place, left, (secret, field.hidden()));
             self.add_node(run_id(id, i), run);
         }
+    }
+
+    /// A line for a screen reader. `left` is where it begins, in pixels. What
+    /// is secret is only dots there, and what is hidden also in the window.
+    pub(crate) fn text_run(
+        &self,
+        line: &Line,
+        text: &str,
+        place: Rect,
+        left: f32,
+        (secret, hidden): (bool, bool),
+    ) -> Node {
+        let (s, letters) = (self.paint.scale, &line.letters);
+        let mut run = self.node(Role::TextRun, "", place);
+        // The length of a letter has to fit in a byte.
+        let spoken = |l: &Letter| match secret {
+            true => "\u{2022}",
+            false => &text[l.start..text.floor_char_boundary(l.end.min(l.start + 255))],
+        };
+        run.set_value(letters.iter().map(spoken).collect::<String>());
+        run.set_text_direction(TextDirection::LeftToRight);
+        run.set_character_lengths(letters.iter().map(|l| spoken(l).len() as u8).collect::<Vec<_>>());
+        let places = letters.iter().enumerate().map(|(i, l)| {
+            let x = if hidden { i as f32 * DOT * s } else { l.x };
+            (left + x) / s - place.x
+        });
+        run.set_character_positions(places.collect::<Vec<_>>());
+        let wide = |l: &Letter| if hidden { DOT } else { l.w / s };
+        run.set_character_widths(letters.iter().map(wide).collect::<Vec<_>>());
+        let words = letters.iter().enumerate().filter(|(_, l)| l.word && !secret);
+        run.set_word_starts(words.filter_map(|(i, _)| u8::try_from(i).ok()).collect::<Vec<_>>());
+        run
     }
 }
 
@@ -834,8 +848,16 @@ pub(crate) fn inner_id(field: Id, n: usize) -> Id {
 }
 
 /// The part of a field that holds one line.
-fn run_id(field: Id, line: usize) -> Id {
+pub(crate) fn run_id(field: Id, line: usize) -> Id {
     NodeId((field.0 ^ (1 << 63)).wrapping_add(line as u64))
+}
+
+/// For a screen reader: a place in lines, of which the first is number
+/// `first` in `id`.
+pub(crate) fn position(id: Id, first: usize, lines: &[Line], byte: usize) -> TextPosition {
+    let i = lines.partition_point(|l| l.range.end <= byte).min(lines.len().saturating_sub(1));
+    let letters = lines.get(i).map_or(&[][..], |l| &l.letters);
+    TextPosition { node: run_id(id, first + i), character_index: letters.partition_point(|l| l.start < byte) }
 }
 
 fn insert(d: &mut PlainEditorDriver<'_, ()>, text: &str, sort: Sort) {
@@ -853,15 +875,15 @@ struct Dots {
 }
 
 /// A line as it is drawn, with its line break. `y` and `h` are in pixels.
-struct Line {
+pub(crate) struct Line {
     range: Range<usize>,
-    y: f32,
-    h: f32,
+    pub y: f32,
+    pub h: f32,
     letters: Vec<Letter>,
 }
 
 /// A letter as people see it, which can be several code points.
-struct Letter {
+pub(crate) struct Letter {
     start: usize,
     end: usize,
     x: f32,
@@ -903,30 +925,35 @@ impl Field {
         {
             return lines.clone();
         }
-        let line = |l: parley::Line<'_, ()>| {
-            let mut letters: Vec<Letter> = l
-                .runs()
-                .flat_map(|r| r.clusters())
-                .map(|c| Letter {
-                    start: c.text_range().start,
-                    end: c.text_range().end,
-                    x: c.visual_offset().unwrap_or(0.0),
-                    w: c.advance(),
-                    word: c.is_word_boundary(),
-                })
-                .filter(|l| l.end > l.start)
-                .collect();
-            letters.sort_by_key(|l| l.start);
-            let m = l.metrics();
-            Line {
-                range: l.text_range(),
-                y: m.block_min_coord,
-                h: m.block_max_coord - m.block_min_coord,
-                letters,
-            }
-        };
-        let lines = Rc::new(self.editor.try_layout().into_iter().flat_map(|l| l.lines()).map(line).collect());
+        let lines: Rc<Vec<Line>> = Rc::new(self.editor.try_layout().map(lines_of).unwrap_or_default());
         self.lines = Some((now, Rc::clone(&lines)));
         lines
     }
+}
+
+/// The lines and letters of a layout.
+pub(crate) fn lines_of(layout: &parley::Layout<()>) -> Vec<Line> {
+    let line = |l: parley::Line<'_, ()>| {
+        let mut letters: Vec<Letter> = l
+            .runs()
+            .flat_map(|r| r.clusters())
+            .map(|c| Letter {
+                start: c.text_range().start,
+                end: c.text_range().end,
+                x: c.visual_offset().unwrap_or(0.0),
+                w: c.advance(),
+                word: c.is_word_boundary(),
+            })
+            .filter(|l| l.end > l.start)
+            .collect();
+        letters.sort_by_key(|l| l.start);
+        let m = l.metrics();
+        Line {
+            range: l.text_range(),
+            y: m.block_min_coord,
+            h: m.block_max_coord - m.block_min_coord,
+            letters,
+        }
+    };
+    layout.lines().map(line).collect()
 }

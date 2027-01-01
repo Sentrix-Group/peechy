@@ -338,6 +338,7 @@ impl Ui {
     /// place in a row, and takes what was said in front. `wide` is how wide
     /// the widget is by itself.
     pub(crate) fn begin(&mut self, gap: Gap, wide: Option<f32>) {
+        self.end_text_menu();
         self.now = std::mem::take(&mut self.next);
         self.end_cell();
         if gap != Gap::Row || self.prev != Gap::Row || self.flow.is_some() {

@@ -137,6 +137,11 @@ impl Ui {
         }
     }
 
+    /// How Ctrl with this letter is written.
+    pub(crate) fn control(&self, c: char) -> String {
+        self.shown(Some(Shortcut { key: Key::Char(c), mods: Mods::CTRL }))
+    }
+
     pub(crate) fn shown(&self, shortcut: Option<Shortcut>) -> String {
         shortcut.map_or(String::new(), |s| s.show(self.buttons == Buttons::Mac, &self.words))
     }

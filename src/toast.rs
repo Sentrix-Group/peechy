@@ -24,7 +24,8 @@ pub(crate) struct Toast {
 impl Ui {
     /// Shows a short message at the bottom of the window for four seconds.
     /// Call it once, when something happened. A screen reader speaks it. A new
-    /// one takes the place of the old one.
+    /// one takes the place of the old one. When the widget with the focus is
+    /// there, it goes above that.
     ///
     /// ```no_run
     /// # peechy::run("Notes", |ui| {
@@ -75,6 +76,32 @@ impl Ui {
         self.toast_hit.take_if(|b| b == button).is_some()
     }
 
+    /// At the bottom, or above the widget with the focus when it would cover
+    /// that, or else at the top.
+    fn toast_place(&self, toast: &Toast, button: Id, w: f32, h: f32) -> Rect {
+        let window = self.window();
+        let at = |y: f32| Rect::new(((window.w - w) / 2.0).round(), y.round(), w, h);
+        let low = window.h - h - 20.0;
+        // It stays where it is while somebody is at it.
+        let used = self.pointing && self.pointer.is_some_and(|p| toast.place.contains(p));
+        if toast.place.h > 0.0 && (used || self.focus == Some(button)) {
+            return at(toast.place.y.min(low));
+        }
+        let top = self.title.map_or(0.0, |r| r.bottom()) + 12.0;
+        let focus = self.order.iter().find(|o| Some(o.id) == self.focus).map(|o| o.rect);
+        // In a field that fills the window only its cursor can stay free.
+        for r in [focus, self.ime].into_iter().flatten().map(|r| r.inset(-8.0)) {
+            let free = |y: &f32| {
+                let over = at(*y).intersect(r);
+                *y >= top && (over.w <= 0.0 || over.h <= 0.0)
+            };
+            if let Some(y) = [low, r.y - h, top].into_iter().find(free) {
+                return at(y);
+            }
+        }
+        at(low)
+    }
+
     /// Over the screen and its dialogs, and below a menu.
     pub(crate) fn draw_toast(&mut self) {
         let Some(mut toast) = self.toast.take() else { return };
@@ -97,7 +124,7 @@ impl Ui {
         let l = self.paint.text.layout(&toast.text, &style, s, Some(most.max(40.0)));
         let high = (l.height() / s).ceil();
         let (w, h) = ((l.full_width() / s).ceil() + 28.0 + end, (high + 20.0).max(t.button_height + 8.0));
-        let r = Rect::new(((window.w - w) / 2.0).round(), window.h - h - 20.0, w, h);
+        let r = self.toast_place(&toast, button, w, h);
         toast.place = r;
         let layer = self.paint.begin_layer();
         self.paint.fill(r, t.float);
