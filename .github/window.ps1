@@ -76,16 +76,17 @@ Click 300 190
 foreach ($k in '^a', 'satu', '{ENTER}', 'dua', '^a', '^c') { [System.Windows.Forms.SendKeys]::SendWait($k) }
 Start-Sleep 1
 Check (((Get-Clipboard) -join '|') -eq 'satu|dua') 'a second line of text'
+# Below is no room for the menu, so it opens above the pointer.
 Click 300 434
 Start-Sleep -Milliseconds 300
-$before = Part 310 440 140 50
+$before = Part 310 340 140 50
 Button 8; Button 16
 Start-Sleep -Milliseconds 300
 Shot '2-menu'
-Check ((Part 310 440 140 50) -ne $before) 'a right click opens a menu'
+Check ((Part 310 340 140 50) -ne $before) 'a right click opens a menu'
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Start-Sleep -Milliseconds 300
-Check ((Part 310 440 140 50) -eq $before) 'Escape closes it'
+Check ((Part 310 340 140 50) -eq $before) 'Escape closes it'
 Click 493 22
 
 Go 150 20
