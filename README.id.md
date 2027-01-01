@@ -9,8 +9,10 @@ Dibaca "pi-ci". [English](README.md)
 Ini versi awal. Belum ada di crates.io, dan API-nya masih berubah.
 
 - Tombol dan lainnya digambar sendiri dengan CPU, jadi tidak butuh GPU.
-- Ada tombol, sakelar, daftar, menu, dialog, kolom teks, gambar, bilah progres,
-  dan baris judul sendiri.
+- Ada tombol, sakelar, kotak centang, menu pilihan, daftar, menu, dialog, gambar,
+  bilah progres, baris judul sendiri, serta kolom untuk teks, angka, dan kata sandi.
+- Ada 43 ikon, dan bisa pakai ikon sendiri dari path SVG. Pintasan keyboard ditulis
+  sesuai kebiasaan tiap sistem.
 - Bisa dipakai dengan keyboard, dan isi jendelanya bisa dibaca pembaca layar.
 - Terang atau [gelap](docs/dark.png) mengikuti sistem, dengan satu [warna utama](docs/accents.png)
   yang bisa diganti. Ada juga [tema piksel](docs/demo.png).
@@ -59,4 +61,5 @@ gulir, dan kursor teks.
 [MIT](LICENSE-MIT) atau [Apache 2.0](LICENSE-APACHE), bebas pilih.
 
 Huruf JetBrains Mono memakai
-[SIL Open Font License 1.1](assets/fonts/OFL.txt).
+[SIL Open Font License 1.1](assets/fonts/OFL.txt). Ikonnya dari
+[Lucide](https://lucide.dev), dengan [lisensi ISC dan MIT](assets/icons/LICENSE).

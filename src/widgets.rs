@@ -1,7 +1,7 @@
 use crate::layout::{Gap, hash};
 use crate::motion::Part;
 use crate::ui::{FADE, Id, Kind, Pointer};
-use crate::{Align, Color, Event, Image, Painter, Rect, Style, Ui, test::Key};
+use crate::{Align, Color, Event, Icon, Image, Painter, Rect, Style, Ui, test::Key};
 use accesskit::{Action, Live, NodeId, Role, Toggled};
 use std::borrow::Cow;
 
@@ -16,6 +16,7 @@ pub struct Item<'a> {
     text: Cow<'a, str>,
     detail: Cow<'a, str>,
     image: Option<&'a Image>,
+    icon: Option<Icon>,
 }
 
 impl<'a> Item<'a> {
@@ -33,7 +34,15 @@ impl<'a> Item<'a> {
     pub fn image(self, image: &'a Image) -> Self {
         Self { image: Some(image), ..self }
     }
+
+    /// An icon before the text.
+    pub fn icon(self, icon: Icon) -> Self {
+        Self { icon: Some(icon), ..self }
+    }
 }
+
+/// Width of an icon beside text, with the gap.
+const SIGN: f32 = 23.0;
 
 const USE: &[Action] = &[Action::Click, Action::Focus];
 
@@ -128,29 +137,37 @@ impl Ui {
 
     /// The main button of a screen. True when it was just pressed.
     pub fn primary(&mut self, text: &str) -> bool {
-        self.any_button(text, true, self.theme.border)
+        self.any_button(text, true, self.theme.border, false)
     }
 
     /// A plain button. True when it was just pressed.
     pub fn button(&mut self, text: &str) -> bool {
-        self.any_button(text, false, self.theme.border)
+        self.any_button(text, false, self.theme.border, false)
     }
 
     /// A plain button for something that stops or removes. True when it was
     /// just pressed.
     pub fn danger(&mut self, text: &str) -> bool {
-        self.any_button(text, false, self.theme.danger)
+        self.any_button(text, false, self.theme.danger, false)
     }
 
-    fn any_button(&mut self, text: &str, main: bool, line: Color) -> bool {
+    /// With `opens` it has a sign for a menu.
+    pub(crate) fn any_button(&mut self, text: &str, main: bool, line: Color, opens: bool) -> bool {
         if self.lines.is_some() {
-            return self.menu_line(text);
+            return self.menu_line(text, None);
         }
         let t = self.theme.clone();
+        let (icon, only) = self.next.icon.map_or((None, false), |(i, only)| (Some(i), only));
         let style = Style::new(t.text_size, t.text).align(Align::Center);
         let style = style.weight(if t.pixel { 700.0 } else { 500.0 });
-        let w = self.paint.text_width(text, style).ceil();
-        let w = if t.pixel { w + 42.0 } else { (w + 30.0).max(72.0) };
+        let words = self.paint.text_width(text, style).ceil();
+        let after = if opens { SIGN - 2.0 } else { 0.0 };
+        let signs = after + if icon.is_some() { SIGN } else { 0.0 };
+        let w = match t.pixel {
+            _ if only => t.button_height,
+            true => words + signs + 42.0,
+            false => (words + signs + 30.0).max(72.0),
+        };
         self.begin(Gap::Block, Some(w));
         if self.in_row() {
             // Beside a text field, not beside its name.
@@ -162,17 +179,42 @@ impl Ui {
         self.focusable(id, r, if main { Kind::Main } else { Kind::Button });
         self.spot(id, r, Some(id), Pointer::Hand);
         let pressed = self.activated(id);
-        match t.pixel {
-            true => self.pixel_button(id, r, text, style, main, line),
-            false => self.soft_button(id, r, text, style, main, line),
+        let (face, color) = match t.pixel {
+            true => self.pixel_button(id, r, main, line),
+            false => self.soft_button(id, r, main, line, only),
+        };
+        if let Some(icon) = icon.filter(|_| only) {
+            let size = if t.pixel { 20.0 } else { 18.0 };
+            self.paint.icon(icon, Rect { y: face.y + (face.h - size) / 2.0, h: size, ..face }, color);
+        } else {
+            let inner = face.inset(4.0);
+            let mut x = inner.x + ((inner.w - words - signs) / 2.0).max(0.0);
+            if let Some(icon) = icon {
+                self.paint.icon(icon, Rect::new(x, inner.y, 16.0, inner.h), color);
+                x += SIGN;
+            }
+            let (place, align) = match signs > 0.0 {
+                true => (Rect { x, w: (inner.right() - x - after).max(0.0), ..inner }, Align::Left),
+                false => (inner, Align::Center),
+            };
+            self.paint.text(text, place, Style { color, ..style }.align(align));
+            if opens {
+                let sign = Rect::new(x + words + 6.0, inner.y, 16.0, inner.h);
+                self.paint.icon(Icon::DOWN, sign, if main { color } else { color.with(t.dim, 0.7) });
+            }
         }
         self.ring(id, r);
         let node = self.widget(Role::Button, text, r, USE);
+        let keys = node.keyboard_shortcut().unwrap_or_default().to_owned();
         self.add_node(id, node);
+        if only {
+            self.tip_for(id, r, format!("{text}  {keys}").trim_end().to_owned());
+        }
         pressed
     }
 
-    fn pixel_button(&mut self, id: Id, r: Rect, text: &str, style: Style, main: bool, line: Color) {
+    /// Draws a button without its name, and gives the place and colour for that.
+    fn pixel_button(&mut self, id: Id, r: Rect, main: bool, line: Color) -> (Rect, Color) {
         let t = self.theme.clone();
         let hover = self.hover == Some(id);
         let press = hover && self.pressed == Some(id) && !self.disabled;
@@ -194,10 +236,11 @@ impl Ui {
                 false => line,
             }
         };
-        self.paint.text(text, r.inset(4.0), Style { color, ..style });
+        (r, color)
     }
 
-    fn soft_button(&mut self, id: Id, r: Rect, text: &str, style: Style, main: bool, line: Color) {
+    /// The same. A `quiet` one is only its icon until the pointer comes.
+    fn soft_button(&mut self, id: Id, r: Rect, main: bool, line: Color, quiet: bool) -> (Rect, Color) {
         let t = self.theme.clone();
         let (hover, press) = self.touch(id);
         let danger = line == t.danger;
@@ -209,6 +252,13 @@ impl Ui {
             t.on_accent
         } else {
             let color = if danger { t.danger } else { t.text };
+            if quiet {
+                let fill = self.behind.with(color, 0.07 * hover + 0.08 * press);
+                if fill != self.behind {
+                    self.paint.round(r, t.radius, None, fill);
+                }
+                return (r, if danger { color } else { t.soft.with(t.text, hover) });
+            }
             // In the dark it is a little lighter than what is behind it.
             let rest = if t.is_dark() { self.behind.with(t.text, 0.06) } else { t.card };
             let fill = rest.with(color, 0.05 * hover + 0.08 * press);
@@ -222,7 +272,7 @@ impl Ui {
             self.paint.round(r, t.radius, Some(hair), edge);
             color
         };
-        self.paint.text(text, r.inset(4.0), Style { color, ..style });
+        (r, color)
     }
 
     /// What a switch and an open row share. `right` is the width of what
@@ -241,6 +291,15 @@ impl Ui {
             }
         };
         let color = if t.pixel && self.hover == Some(id) { t.accent } else { t.text };
+        let full = inner;
+        let mut inner = inner;
+        if let Some((icon, _)) = self.now.icon {
+            let color = if color == t.text { t.soft } else { color };
+            // Not under the line of the focus.
+            let free = if t.pixel { 4.0 } else { 0.0 };
+            self.paint.icon(icon, Rect::new(inner.x + free, r.y, 18.0, inner.h), color);
+            (inner.x, inner.w) = (inner.x + 30.0 + free, (inner.w - 30.0 - free).max(1.0));
+        }
         let w = inner.w - right - 14.0;
         let style = Style::new(t.text_size, color);
         if let Some(note) = note {
@@ -257,7 +316,7 @@ impl Ui {
         } else {
             self.ring(id, r.inset(8.0));
         }
-        (r, inner)
+        (r, full)
     }
 
     /// The box of a row. It is drawn as if it is the last one. The next row
@@ -292,7 +351,11 @@ impl Ui {
     }
 
     /// A switch that changes `on` itself. True when it was just changed.
+    /// In a menu it is a line with a tick.
     pub fn switch(&mut self, name: &str, on: &mut bool) -> bool {
+        if self.lines.is_some() {
+            return self.checkbox(name, on);
+        }
         self.begin(Gap::Row, None);
         let note = self.now.note.take();
         let t = self.theme.clone();
@@ -338,10 +401,16 @@ impl Ui {
     /// A row that opens something, with what is chosen now. True when it was
     /// just pressed.
     pub fn open_row(&mut self, name: &str, value: &str) -> bool {
+        self.value_row(name, value, false).2
+    }
+
+    /// An open row, or with `down` one that opens a list. Gives also the
+    /// place of its value.
+    pub(crate) fn value_row(&mut self, name: &str, value: &str, down: bool) -> (Id, Rect, bool) {
         self.begin(Gap::Row, None);
         let note = self.now.note.take();
         let t = self.theme.clone();
-        let id = self.id("open row", name);
+        let id = self.id(if down { "dropdown row" } else { "open row" }, name);
         let pressed = self.activated(id);
         let color = if t.pixel { t.accent } else { t.dim };
         let style = Style::new(t.text_size, color).align(Align::Right);
@@ -351,17 +420,30 @@ impl Ui {
         self.paint.text(value, Rect { x: inner.right() - sign - w, w, ..inner }, style);
         let color = if t.pixel && self.hover == Some(id) { t.accent } else { t.dim };
         let y = inner.y + inner.h / 2.0;
-        let (x, size, wide) =
-            if t.pixel { (r.right() - 7.0, 4.0, 1.8) } else { (inner.right() - 5.0, 4.0, 1.5) };
-        self.paint.line(&[(x, y - size), (x + size, y), (x, y + size)], wide, color);
+        if down {
+            let end = if t.pixel { 15.0 } else { 14.0 };
+            self.paint.icon(Icon::DOWN, Rect::new(inner.right() - end, inner.y, 16.0, inner.h), color);
+        } else {
+            let (x, size, wide) =
+                if t.pixel { (r.right() - 7.0, 4.0, 1.8) } else { (inner.right() - 5.0, 4.0, 1.5) };
+            self.paint.line(&[(x, y - size), (x + size, y), (x, y + size)], wide, color);
+        }
 
-        let mut node = self.widget(Role::Button, name, r, USE);
-        node.set_description(match note {
-            Some(note) => format!("{value}. {note}"),
-            None => value.to_owned(),
-        });
+        let mut node = self.widget(if down { Role::ComboBox } else { Role::Button }, name, r, USE);
+        match (down, note) {
+            (true, note) => {
+                node.set_value(value);
+                note.into_iter().for_each(|n| node.set_description(n));
+            }
+            (false, Some(note)) => node.set_description(format!("{value}. {note}")),
+            (false, None) => node.set_description(value),
+        }
         self.add_node(id, node);
-        pressed
+        // Where a button of the usual height would be.
+        let h = t.button_height.min(r.h - 8.0);
+        let w = w + sign + 12.0;
+        let place = Rect::new(inner.right() - w + 8.0, r.y + ((r.h - h) / 2.0).round(), w, h);
+        (id, place, pressed)
     }
 
     /// A list of `len` lines. `item` is asked for the lines that are in view,
@@ -388,6 +470,7 @@ impl Ui {
         let t = self.theme.clone();
         let id = self.id("list", name);
         let h = self.height_of(id, f32::INFINITY);
+        self.shortcut_focus(id);
         let view = self.take(h);
         let line = t.list_row_height;
         let content = line * len as f32;
@@ -437,6 +520,7 @@ impl Ui {
         // With a picture in one line, all texts begin at the same place.
         let picture = match lines.iter().any(|l| l.1.image.is_some()) {
             true => line - if t.pixel { 12.0 } else { 8.0 },
+            false if lines.iter().any(|l| l.1.icon.is_some()) => 18.0,
             false => 0.0,
         };
         for (i, item) in &lines {
@@ -474,7 +558,14 @@ impl Ui {
             }
             let mut inner = Rect::new(r.x + 14.0, r.y, (r.w - 32.0).max(0.0), r.h);
             if picture > 0.0 {
-                if let Some(image) = item.image {
+                if let Some(icon) = item.icon {
+                    let color = if on { t.accent } else { t.soft };
+                    self.paint.icon(
+                        icon,
+                        Rect::new(inner.x + (picture - 18.0) / 2.0, r.y, 18.0, line),
+                        color,
+                    );
+                } else if let Some(image) = item.image {
                     let place = Rect::new(inner.x, r.y + (line - picture + 1.0) / 2.0, picture, picture);
                     let place = image.fit(place);
                     self.paint.image(image, place);

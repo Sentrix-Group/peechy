@@ -486,3 +486,35 @@ fn a_key_keeps_the_focus_when_the_text_changes() {
         assert_eq!(t.focus(), focus);
     }
 }
+
+/// Two widgets with the same name are two widgets. When one goes away while
+/// the focus is on them, nothing can know which one it was.
+#[test]
+fn the_same_name_twice_works_and_a_doubt_is_said() {
+    fn screen(s: &mut (Vec<String>, bool), ui: &mut Ui) {
+        for (i, text) in s.0.iter_mut().enumerate() {
+            if s.1 {
+                ui.scope(i, |ui| _ = ui.text_field("Name", text));
+            } else {
+                ui.text_field("Name", text);
+            }
+        }
+    }
+    let texts = || vec![String::new(), String::new()];
+    let mut t = Test::new(300.0, 300.0, (texts(), false), screen);
+    t.key(Key::Tab, NONE);
+    t.write("a");
+    t.key(Key::Tab, NONE);
+    t.write("b");
+    assert_eq!(t.s.0, ["a", "b"]);
+    assert!(t.ui.ui.said.is_empty());
+    t.s.0.remove(0);
+    t.draw();
+    assert_eq!(t.ui.ui.said.len(), usize::from(cfg!(debug_assertions)));
+
+    let mut t = Test::new(300.0, 300.0, (texts(), true), screen);
+    t.key(Key::Tab, NONE);
+    t.s.0.pop();
+    t.draw();
+    assert!(t.ui.ui.said.is_empty());
+}

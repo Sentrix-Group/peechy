@@ -12,7 +12,8 @@ use winit::{
     dpi::{LogicalPosition, LogicalSize},
     event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle},
-    keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey},
+    keyboard::{Key as WinitKey, ModifiersState, NamedKey, PhysicalKey},
+    raw_window_handle::{self as raw, HasDisplayHandle, HasWindowHandle},
     window::{CursorIcon, ResizeDirection, WindowId},
 };
 
@@ -67,6 +68,46 @@ impl std::error::Error for Error {}
 
 fn error(e: impl fmt::Display) -> Error {
     Error(e.to_string())
+}
+
+/// The window as the system knows it. Crates that open a dialog of the system
+/// want it, so that the dialog stays in front. With [rfd](https://docs.rs/rfd)
+/// and a [`Task`](crate::Task), so that the window goes on:
+///
+/// ```ignore
+/// if ui.button("Open...") {
+///     let dialog = rfd::FileDialog::new().set_parent(&ui.window_handle());
+///     opening = Some(ui.task(move |_| dialog.pick_file()));
+/// }
+/// if let Some(file) = opening.as_mut().and_then(|t| t.result()) {
+///     opening = None;
+///     // `file` is None when nothing was chosen.
+/// }
+/// ```
+///
+/// It has the traits of `raw-window-handle` 0.6. In a test there is no window,
+/// and then they give an error.
+#[derive(Clone)]
+pub struct WindowHandle(Option<Rc<winit::window::Window>>);
+
+impl HasWindowHandle for WindowHandle {
+    fn window_handle(&self) -> std::result::Result<raw::WindowHandle<'_>, raw::HandleError> {
+        self.0.as_ref().ok_or(raw::HandleError::Unavailable)?.window_handle()
+    }
+}
+
+impl HasDisplayHandle for WindowHandle {
+    fn display_handle(&self) -> std::result::Result<raw::DisplayHandle<'_>, raw::HandleError> {
+        self.0.as_ref().ok_or(raw::HandleError::Unavailable)?.display_handle()
+    }
+}
+
+impl Ui {
+    /// For crates that need the window, such as one that opens files. See
+    /// [`WindowHandle`].
+    pub fn window_handle(&self) -> WindowHandle {
+        WindowHandle(self.real.clone())
+    }
 }
 
 /// How the window starts. Sizes are in points.
@@ -231,6 +272,7 @@ impl<F: FnMut(&mut Ui)> App<F> {
         let context = softbuffer::Context::new(events.owned_display_handle()).map_err(error)?;
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(error)?;
         self.open = Some(Open { surface, access, window: window.clone() });
+        self.ui.real = Some(window.clone());
         self.draw()?;
         window.set_visible(true);
         window.request_redraw();
@@ -396,20 +438,17 @@ fn key(e: &KeyEvent) -> Option<Key> {
         NamedKey::Backspace => Key::Backspace,
         NamedKey::Delete => Key::Delete,
         NamedKey::ContextMenu => Key::Menu,
-        _ => return None,
+        // F1 to F24.
+        other => Key::F(format!("{other:?}").strip_prefix('F')?.parse().ok()?),
     })
 }
 
+/// The letter that is there on a keyboard for English.
 fn by_place(key: PhysicalKey) -> Option<char> {
-    match key {
-        PhysicalKey::Code(KeyCode::KeyA) => Some('a'),
-        PhysicalKey::Code(KeyCode::KeyC) => Some('c'),
-        PhysicalKey::Code(KeyCode::KeyV) => Some('v'),
-        PhysicalKey::Code(KeyCode::KeyX) => Some('x'),
-        PhysicalKey::Code(KeyCode::KeyY) => Some('y'),
-        PhysicalKey::Code(KeyCode::KeyZ) => Some('z'),
-        _ => None,
-    }
+    let PhysicalKey::Code(code) = key else { return None };
+    let name = format!("{code:?}");
+    let letter = name.strip_prefix("Key").or(name.strip_prefix("Digit"))?;
+    letter.chars().next().map(|c| c.to_ascii_lowercase())
 }
 
 impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {

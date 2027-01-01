@@ -1,16 +1,44 @@
 //! Every widget in a small app: the journal of an orchard. All of it is made up.
 
-use peechy::{Image, Item, Task, Theme, Ui, Window};
+use peechy::{Icon, Image, Item, Task, Theme, Ui, Window};
 use std::time::Duration;
 
 fn main() -> peechy::Result {
     let mut app = Orchard::new();
+    // `gallery dark` opens it dark.
+    let look = std::env::args().nth(1).unwrap_or_default();
+    app.look = LOOKS.iter().position(|l| l.eq_ignore_ascii_case(&look)).unwrap_or(0);
     Window::new("Orchard").size(920.0, 640.0).run(move |ui| app.screen(ui))
 }
 
-const PAGES: [&str; 5] = ["Today", "Baskets", "Journal", "Settings", "Buttons"];
+const PAGES: [(&str, Icon); 7] = [
+    ("Today", Icon::CALENDAR),
+    ("Baskets", Icon::FOLDER),
+    ("Delivery", Icon::SEND),
+    ("Journal", Icon::EDIT),
+    ("Settings", Icon::SETTINGS),
+    ("Buttons", Icon::STAR),
+    ("Fields", Icon::CHECK),
+];
 const LOOKS: [&str; 4] = ["System", "Light", "Dark", "Pixel"];
 const UNITS: [&str; 2] = ["Kilograms", "Pounds"];
+const BOXES: [&str; 3] = ["Wooden boxes", "Cardboard", "Their own crates"];
+const MARKETS: [&str; 14] = [
+    "Abbey Square",
+    "Bridge Street",
+    "Castle Hill",
+    "Corn Exchange",
+    "Fountain Yard",
+    "Harbour Hall",
+    "Long Meadow",
+    "Market Cross",
+    "Mill Lane",
+    "New Town",
+    "Old Station",
+    "Saint Anne",
+    "South Gate",
+    "Water Lane",
+];
 
 struct Basket {
     name: String,
@@ -36,6 +64,21 @@ struct Orchard {
     backup: Option<Task<()>>,
     status: String,
     photos: Vec<Image>,
+    search: String,
+    by_weight: bool,
+    order: Order,
+}
+
+/// A delivery to a market.
+struct Order {
+    market: usize,
+    boxes: usize,
+    count: u32,
+    price: f64,
+    password: String,
+    cover: bool,
+    call: bool,
+    asking: bool,
 }
 
 impl Orchard {
@@ -72,6 +115,18 @@ impl Orchard {
             backup: None,
             status: String::new(),
             photos: (0..4).filter_map(peach).collect(),
+            search: String::new(),
+            by_weight: false,
+            order: Order {
+                market: 5,
+                boxes: 0,
+                count: 12,
+                price: 3.4,
+                password: "six ladders".into(),
+                cover: true,
+                call: false,
+                asking: false,
+            },
         }
     }
 
@@ -83,18 +138,18 @@ impl Orchard {
             _ => None,
         });
         ui.side(210.0, |ui| {
-            if ui.list("Pages", PAGES.len(), &mut self.page, |i| Item::new(PAGES[i])) {
+            if ui.list("Pages", PAGES.len(), &mut self.page, |i| Item::new(PAGES[i].0).icon(PAGES[i].1)) {
                 self.status.clear();
             }
-            if ui.open_row("Look", LOOKS[self.look]) {
-                self.look = (self.look + 1) % LOOKS.len();
-            }
+            ui.dropdown_row("Look", &mut self.look, &LOOKS);
         });
         match self.page {
             Some(1) => self.baskets(ui),
-            Some(2) => self.journal(ui),
-            Some(3) => self.settings(ui),
-            Some(4) => self.buttons(ui),
+            Some(2) => self.delivery(ui),
+            Some(3) => self.journal(ui),
+            Some(4) => self.settings(ui),
+            Some(5) => self.buttons(ui),
+            Some(6) => self.fields(ui),
             _ => self.today(ui),
         }
     }
@@ -104,11 +159,11 @@ impl Orchard {
         ui.text("Dry until the evening. The Red Haven rows are ripe, and Suncrest can wait two more days.");
         ui.progress("Picked today", self.picked);
         ui.row(|ui| {
-            if ui.primary("Add a basket") {
+            if ui.icon(Icon::PLUS).primary("Add a basket") {
                 self.picked = (self.picked + 0.08).min(1.0);
                 self.status = "One more basket in the shed.".into();
             }
-            if ui.button("Start again") {
+            if ui.icon(Icon::UNDO).button("Start again") {
                 self.picked = 0.0;
                 self.status = "A new day.".into();
             }
@@ -124,34 +179,69 @@ impl Orchard {
 
     fn baskets(&mut self, ui: &mut Ui) {
         ui.title("Baskets");
-        ui.list("Baskets", self.baskets.len(), &mut self.chosen, |i| {
-            let b = &self.baskets[i];
+        ui.row(|ui| {
+            ui.shortcut("Ctrl+F").search("Search baskets", &mut self.search);
+            if ui.icon_only(Icon::PLUS).shortcut("Ctrl+N").button("New basket") {
+                self.baskets.push(Basket { name: "Without a name".into(), weight: 10.0, photo: 1 });
+            }
+            ui.icon_only(Icon::MORE).menu_button("More", |ui| {
+                if ui.icon(Icon::COPY).shortcut("Ctrl+Shift+C").button("Copy all names") {
+                    let names: Vec<_> = self.baskets.iter().map(|b| b.name.as_str()).collect();
+                    ui.copy(&names.join("\n"));
+                }
+                ui.checkbox("Heavy ones first", &mut self.by_weight);
+                ui.separator();
+                ui.menu_button("Weight in", |ui| {
+                    for (i, unit) in UNITS.iter().enumerate() {
+                        if ui.checkbox(unit, &mut (self.units == i)) {
+                            self.units = i;
+                        }
+                    }
+                });
+                ui.enabled(false, |ui| ui.icon(Icon::UPLOAD).button("Send to the shed"));
+            });
+        });
+        let word = self.search.to_lowercase();
+        let fits = |i: &usize| self.baskets[*i].name.to_lowercase().contains(&word);
+        let mut found: Vec<usize> = (0..self.baskets.len()).filter(fits).collect();
+        if self.by_weight {
+            found.sort_by(|a, b| self.baskets[*b].weight.total_cmp(&self.baskets[*a].weight));
+        }
+        let mut row = found.iter().position(|i| Some(*i) == self.chosen);
+        ui.list("Baskets", found.len(), &mut row, |i| {
+            let b = &self.baskets[found[i]];
             Item::new(&b.name).detail(weight(b.weight, self.units)).image(&self.photos[b.photo])
         });
+        self.chosen = row.map(|i| found[i]);
         let some = self.chosen.is_some();
         ui.context_menu(|ui| {
-            if ui.enabled(some, |ui| ui.button("Rename")) {
+            if ui.enabled(some, |ui| ui.icon(Icon::EDIT).shortcut("F2").button("Rename")) {
                 self.renaming = self.chosen.map(|i| self.baskets[i].name.clone());
             }
-            if ui.button("Copy the name")
+            if ui.icon(Icon::COPY).shortcut("Ctrl+C").button("Copy the name")
                 && let Some(i) = self.chosen
             {
                 ui.copy(&self.baskets[i].name);
             }
             ui.enabled(false, |ui| ui.button("Move to the shed"));
-            self.removing |= ui.enabled(some, |ui| ui.button("Remove"));
+            ui.separator();
+            self.removing |= ui.enabled(some, |ui| ui.icon(Icon::TRASH).shortcut("Delete").button("Remove"));
         });
         ui.row(|ui| {
             if ui.enabled(some, |ui| ui.button("Rename")) {
                 self.renaming = self.chosen.map(|i| self.baskets[i].name.clone());
             }
-            self.removing |= ui.enabled(some, |ui| ui.danger("Remove"));
+            self.removing |= ui.enabled(some, |ui| ui.icon(Icon::TRASH).danger("Remove"));
         });
 
         let Some(i) = self.chosen else { return };
         if self.removing
-            && let Some(yes) =
-                ui.ask("Remove this basket?", "It also leaves the total of today.", "Remove", "Keep it")
+            && let Some(yes) = ui.ask_danger(
+                "Remove this basket?",
+                "It also leaves the total of today.",
+                "Remove",
+                "Keep it",
+            )
         {
             self.removing = false;
             if yes {
@@ -179,6 +269,53 @@ impl Orchard {
         }
     }
 
+    fn delivery(&mut self, ui: &mut Ui) {
+        let o = &mut self.order;
+        ui.title("Delivery");
+        ui.text(
+            "The van leaves at six in the morning. What is ordered before nine in the evening comes along.",
+        );
+        ui.columns(2, |ui| {
+            ui.dropdown("Market", &mut o.market, &MARKETS);
+            ui.password("Password of the market", &mut o.password);
+            ui.number("Number of baskets", &mut o.count, 1..=40);
+            ui.step(0.05).number("Price for a kilogram", &mut o.price, 0.5..=9.0);
+        });
+        ui.columns(2, |ui| {
+            ui.radio("Packed in", &mut o.boxes, &BOXES);
+            ui.scope("extra", |ui| {
+                ui.note("When it rains or gets hot").checkbox("Cover the fruit", &mut o.cover);
+                ui.checkbox("Call before arrival", &mut o.call);
+            });
+        });
+        ui.row(|ui| {
+            if ui.icon(Icon::SEND).shortcut("Ctrl+Enter").primary("Order the van") {
+                self.status = format!("{} baskets go to {}.", o.count, MARKETS[o.market]);
+            }
+            ui.menu_button("Other days", |ui| {
+                for day in ["Tomorrow", "Every Friday"] {
+                    if ui.icon(Icon::CALENDAR).button(day) {
+                        self.status = format!("{day}, at six.");
+                    }
+                }
+                ui.separator();
+                o.asking |= ui.icon(Icon::TRASH).button("Cancel all deliveries");
+            });
+        });
+        if o.asking
+            && let Some(yes) = ui.ask_danger(
+                "Cancel all deliveries?",
+                "The markets get a message.",
+                "Cancel them",
+                "Go back",
+            )
+        {
+            o.asking = false;
+            self.status = if yes { "All are cancelled." } else { "" }.into();
+        }
+        ui.status(&self.status);
+    }
+
     fn journal(&mut self, ui: &mut Ui) {
         ui.title("Journal");
         ui.height(170.0).text_area("Notes of today", &mut self.journal);
@@ -204,9 +341,7 @@ impl Orchard {
         ui.enabled(self.frost || self.rain, |ui| ui.switch("Play a sound", &mut self.sound));
 
         ui.heading("Orchard");
-        if ui.open_row("Weight", UNITS[self.units]) {
-            self.units = (self.units + 1) % UNITS.len();
-        }
+        ui.dropdown_row("Weight", &mut self.units, &UNITS);
         if ui.open_row("Saved in", "Documents/Orchard") {
             self.status = "Choosing a folder is not in this example.".into();
         }
@@ -252,6 +387,14 @@ impl Orchard {
                         ui.button("Weigh");
                         ui.danger("Throw away");
                     });
+                    ui.row(|ui| {
+                        ui.icon(Icon::DOWNLOAD).primary("Fetch");
+                        ui.icon(Icon::CALENDAR).button("Plan");
+                        ui.menu_button("Sort", |ui| _ = ui.button("By name"));
+                        ui.icon_only(Icon::EDIT).button("Edit");
+                        ui.icon_only(Icon::STAR).button("Keep");
+                        ui.icon_only(Icon::TRASH).danger("Remove");
+                    });
                     ui.switch("Gate open", &mut self.frost);
                     ui.open_row("Shed", "North");
                     ui.columns(2, |ui| {
@@ -261,6 +404,29 @@ impl Orchard {
                 });
             });
         }
+    }
+
+    fn fields(&mut self, ui: &mut Ui) {
+        let o = &mut self.order;
+        ui.title("Fields");
+        ui.text("Ready at the left, and not now at the right.");
+        ui.columns(2, |ui| {
+            for on in [true, false] {
+                ui.scope(on, |ui| {
+                    ui.enabled(on, |ui| {
+                        ui.search("Search the shed", &mut self.search);
+                        ui.dropdown("Market", &mut o.market, &MARKETS);
+                        ui.number("Number of baskets", &mut o.count, 1..=40);
+                        ui.password("Password", &mut o.password);
+                        ui.radio("Packed in", &mut o.boxes, &BOXES);
+                        ui.checkbox("Cover the fruit", &mut o.cover);
+                        ui.checkbox("Call before arrival", &mut o.call);
+                        ui.icon(Icon::BELL).switch("Sound", &mut self.sound);
+                        ui.icon(Icon::FOLDER).dropdown_row("Weight", &mut self.units, &UNITS);
+                    });
+                });
+            }
+        });
     }
 }
 

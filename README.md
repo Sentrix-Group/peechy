@@ -9,8 +9,10 @@ Say "pea-chee". [Bahasa Indonesia](README.id.md)
 It is an early version. It is not on crates.io yet, and the API still changes.
 
 - Draws its own widgets on the CPU, so it needs no GPU.
-- Buttons, switches, lists, menus, dialogs, text fields, pictures, a progress bar
-  and its own title bar.
+- Buttons, switches, checkboxes, dropdowns, lists, menus, dialogs, fields for text,
+  numbers and passwords, pictures, a progress bar and its own title bar.
+- 43 icons, and your own from an SVG path. Keyboard shortcuts that are shown as each
+  system writes them.
 - Works with the keyboard and gives screen readers a description of the window.
 - Light or [dark](docs/dark.png) as the system has it, with one [accent colour](docs/accents.png)
   you can change. There is also a [pixel theme](docs/demo.png).
@@ -59,4 +61,5 @@ position and the text cursor.
 [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.
 
 The font, JetBrains Mono, is under the
-[SIL Open Font License 1.1](assets/fonts/OFL.txt).
+[SIL Open Font License 1.1](assets/fonts/OFL.txt). The icons come from
+[Lucide](https://lucide.dev), under the [ISC and MIT licenses](assets/icons/LICENSE).

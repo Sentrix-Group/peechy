@@ -15,9 +15,7 @@ fn main() -> peechy::Result {
     peechy::run("Settings", move |ui| {
         ui.heading("General");
         ui.text_field("Device name", &mut s.name);
-        if ui.open_row("Language", LANGUAGES[s.language]) {
-            s.language = (s.language + 1) % LANGUAGES.len();
-        }
+        ui.dropdown_row("Language", &mut s.language, &LANGUAGES);
         ui.note("When a file arrives").switch("Sound", &mut s.sound);
         ui.row(|ui| {
             if ui.enabled(!s.name.is_empty(), |ui| ui.primary("Save")) {

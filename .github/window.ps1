@@ -1,4 +1,5 @@
 # Opens the demo and uses it like a person: click, type, drag, maximise, close.
+# Then a dropdown in the gallery.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @'
@@ -48,13 +49,18 @@ function Part($x, $y, $wide, $high) {
 }
 function Check($ok, $what) { if (-not $ok) { Shot 'failed'; throw "failed: $what" }; Write-Host "ok: $what" }
 
-$demo = Start-Process target/release/examples/demo.exe -PassThru
-[void]$demo.Handle
-for ($i = 0; $i -lt 40 -and $demo.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 250; $demo.Refresh() }
+function Open($name) {
+    $p = Start-Process "target/release/examples/$name.exe" -PassThru
+    [void]$p.Handle
+    for ($i = 0; $i -lt 40 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 250; $p.Refresh() }
+    Check ($p.MainWindowHandle -ne 0) "the window of $name opens"
+    [void][Win]::SetForegroundWindow($p.MainWindowHandle)
+    Start-Sleep 2
+    $p
+}
+
+$demo = Open 'demo'
 $w = $demo.MainWindowHandle
-Check ($w -ne 0) 'the window opens'
-[void][Win]::SetForegroundWindow($w)
-Start-Sleep 2
 $a = Place
 Write-Host "place $a"
 Check ($a.W -ge 700 -and $a.H -ge 500) 'it has its size'
@@ -130,3 +136,22 @@ Check (-not $demo.HasExited) 'the close button asks too'
 foreach ($k in '+{TAB}', '{ENTER}') { [System.Windows.Forms.SendKeys]::SendWait($k) }
 Check ($demo.WaitForExit(3000)) 'and then it closes'
 Check ($demo.ExitCode -eq 0) 'it ends without an error'
+
+# The dropdown "Look": opened by mouse, chosen with the keyboard.
+$gallery = Open 'gallery'
+$w = $gallery.MainWindowHandle
+$looks = @{}
+foreach ($look in 'light', 'dark') {
+    $before = Part 60 480 120 90
+    Click 100 606
+    Start-Sleep -Milliseconds 400
+    Shot "5-dropdown-$look"
+    Check ((Part 60 480 120 90) -ne $before) 'a click opens the dropdown'
+    [System.Windows.Forms.SendKeys]::SendWait($look.Substring(0, 1))
+    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Start-Sleep 1
+    Shot "6-gallery-$look"
+    $looks[$look] = Part 300 60 200 60
+}
+Check ($looks.light -ne $looks.dark) 'a letter and Enter choose another look'
+$gallery.Kill()

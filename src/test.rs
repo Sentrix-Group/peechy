@@ -56,6 +56,8 @@ pub enum Key {
     Menu,
     /// A letter or digit, for shortcuts.
     Char(char),
+    /// One of the keys F1, F2 and so on.
+    F(u8),
 }
 
 /// Keys that are held while another one is pressed.
@@ -154,6 +156,11 @@ impl<S> Test<S> {
         n.value().map(str::to_owned).or(number).or(n.description().map(str::to_owned)).unwrap_or_default()
     }
 
+    /// The keys of a widget, as a menu or its tooltip shows them.
+    pub fn shortcut(&self, name: &str) -> String {
+        self.node(name).1.keyboard_shortcut().unwrap_or_default().to_owned()
+    }
+
     /// The name of the widget that gets the keys, or of the window.
     pub fn focus(&self) -> String {
         let tree = self.ui.tree();
@@ -218,6 +225,11 @@ impl<S> Test<S> {
     /// A click in the middle of a widget.
     pub fn click(&mut self, name: &str) {
         self.point_at(name);
+        self.press();
+    }
+
+    /// A click where the pointer is, see [`Test::move_to`].
+    pub fn press(&mut self) {
         self.event(Event::Press { clicks: 1 });
         self.event(Event::Release);
     }

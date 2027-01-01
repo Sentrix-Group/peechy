@@ -56,13 +56,30 @@ pub struct Words {
     pub restore: String,
     /// The button that closes the window.
     pub close: String,
+    /// The button in a password field that shows the password.
+    pub show: String,
+    /// The same button when the password is shown.
+    pub hide: String,
+    /// The button that empties a search field.
+    pub clear: String,
+    /// The button that makes a number smaller.
+    pub less: String,
+    /// The button that makes a number larger.
+    pub more: String,
+    /// Between a number and its decimals. Both a point and a comma can be
+    /// typed.
+    pub decimal: char,
+    /// Other names for keys in shortcuts, such as `("Ctrl", "Strg")`.
+    pub keys: Vec<(String, String)>,
 }
 
 impl Default for Words {
     fn default() -> Self {
         let [minimize, maximize, restore, close] =
             ["Minimize", "Maximize", "Restore", "Close"].map(str::to_owned);
-        Self { minimize, maximize, restore, close }
+        let [show, hide, clear, less, more] = ["Show", "Hide", "Clear", "Less", "More"].map(str::to_owned);
+        let keys = Vec::new();
+        Self { minimize, maximize, restore, close, show, hide, clear, less, more, decimal: '.', keys }
     }
 }
 

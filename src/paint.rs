@@ -1,5 +1,5 @@
 use crate::text::{Coverage, Text};
-use crate::{Align, Color, Rect, Style, Theme};
+use crate::{Align, Color, Icon, Rect, Style, Theme};
 use parley::Layout;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use tiny_skia::{ColorU8, PathBuilder, Pixmap, PremultipliedColorU8, Stroke};
@@ -134,6 +134,10 @@ pub struct Painter {
     /// How much of each pixel a round corner covers, by its radius and its
     /// width in pixels.
     corners: HashMap<(u32, u32), Rc<[u8]>>,
+    /// By size and width of the line, in pixels.
+    icons: HashMap<(Icon, i32, i32), Option<Rc<Coverage>>>,
+    /// Icons without round ends.
+    pub(crate) hard: bool,
 }
 
 impl Painter {
@@ -146,6 +150,8 @@ impl Painter {
             clip: [0; 4],
             layers: Vec::new(),
             corners: HashMap::new(),
+            icons: HashMap::new(),
+            hard: theme.pixel,
         }
     }
 
@@ -412,6 +418,31 @@ impl Painter {
             if i == 0 { p.move_to(x, y) } else { p.line_to(x, y) }
         }
         self.path(p, Some(width), color);
+    }
+
+    pub(crate) fn clear_icons(&mut self) {
+        self.icons.clear();
+    }
+
+    /// An icon in the middle of `r`, as large as fits. 16 points is the size
+    /// beside text.
+    pub fn icon(&mut self, icon: Icon, r: Rect, color: Color) {
+        if !self.on {
+            return;
+        }
+        let side = r.w.min(r.h) * self.scale;
+        let width = ((side * 0.08).round() as i32).max(1);
+        let size = side.round() as i32;
+        let size = size + (size - width).rem_euclid(2);
+        let hard = self.hard;
+        let made = self
+            .icons
+            .entry((icon, size, width))
+            .or_insert_with(|| icon.draw(size, width, hard).map(Rc::new));
+        if let Some(c) = made.clone() {
+            let start = |from: f32, all: f32| ((from + all / 2.0) * self.scale - size as f32 / 2.0).round();
+            self.cover(&c, start(r.x, r.w) as i32, start(r.y, r.h) as i32, color);
+        }
     }
 
     fn path(&mut self, path: PathBuilder, width: Option<f32>, color: Color) {

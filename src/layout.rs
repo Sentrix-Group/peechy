@@ -1,8 +1,9 @@
 //! Where widgets go: the page, a side, rows, columns and the gaps.
 
 use crate::motion::Part;
+use crate::shortcut::Shortcut;
 use crate::ui::{FADE, Pointer, Region, STEP};
-use crate::{Event, Rect, Ui};
+use crate::{Event, Icon, Rect, Ui};
 use accesskit::{Action, Node, NodeId, Role};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -21,6 +22,8 @@ pub(crate) enum Gap {
     Heading,
     /// A row of a group. These touch.
     Row,
+    /// A box to tick. These touch too.
+    Check,
     Block,
 }
 
@@ -51,6 +54,10 @@ pub(crate) struct Extra {
     pub note: Option<String>,
     pub hint: Option<String>,
     pub height: Option<f32>,
+    pub step: Option<f64>,
+    /// The icon, and true when it is shown instead of the name.
+    pub icon: Option<(Icon, bool)>,
+    pub shortcut: Option<Shortcut>,
 }
 
 /// The part of the window that widgets go to by themselves.
@@ -97,6 +104,30 @@ impl Ui {
     /// `f32::INFINITY` it takes what is left of the window.
     pub fn height(&mut self, h: f32) -> &mut Self {
         self.next.height = Some(h);
+        self
+    }
+
+    /// An icon before the name of the next button, row or line of a menu:
+    /// `ui.icon(Icon::TRASH).danger("Delete")`. A [`Ui::list`] has
+    /// [`Item::icon`](crate::Item::icon).
+    pub fn icon(&mut self, icon: Icon) -> &mut Self {
+        self.next.icon = Some((icon, false));
+        self
+    }
+
+    /// An icon instead of the name of the next button:
+    /// `ui.icon_only(Icon::SEARCH).button("Search")`. The name is in its
+    /// tooltip, and a screen reader speaks it.
+    pub fn icon_only(&mut self, icon: Icon) -> &mut Self {
+        self.next.icon = Some((icon, true));
+        self
+    }
+
+    /// How much one press of an arrow changes the next [`Ui::number`], and
+    /// so how many decimals it has:
+    /// `ui.step(0.25).number("Hours", &mut hours, 0.0..=24.0)`.
+    pub fn step(&mut self, step: f64) -> &mut Self {
+        self.next.step = Some(step);
         self
     }
 
@@ -345,7 +376,7 @@ impl Ui {
         }
         let t = &self.theme;
         let h = match (self.prev, gap) {
-            (Gap::Start, _) | (Gap::Row, Gap::Row) => 0.0,
+            (Gap::Start, _) | (Gap::Row, Gap::Row) | (Gap::Check, Gap::Check) => 0.0,
             (Gap::Title, Gap::Heading) if !t.pixel => 20.0,
             (Gap::Title, _) if !t.pixel => 12.0,
             (Gap::Heading, _) if !t.pixel => 8.0,

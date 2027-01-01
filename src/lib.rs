@@ -23,9 +23,14 @@
 //!
 //! - The name comes first and then the value: `ui.switch("Sound", &mut on)`.
 //! - What is extra goes in front: `ui.note("At night too").switch(..)`.
-//!   [`Ui::key`], [`Ui::note`], [`Ui::hint`] and [`Ui::height`] work this way.
+//!   [`Ui::key`], [`Ui::note`], [`Ui::hint`], [`Ui::height`], [`Ui::icon`],
+//!   [`Ui::shortcut`] and [`Ui::step`] work this way.
 //! - What belongs to a widget comes after it: [`Ui::tooltip`] and
 //!   [`Ui::context_menu`].
+//!
+//! A widget is known by its name. Two with the same name in one place work, but
+//! when one of them goes away the other can get its focus. Put things that
+//! repeat in a [`Ui::scope`] of their own. A debug build says when it happens.
 //!
 //! The window is light or dark as the system has it. A [`Theme`] changes
 //! colours and sizes: [`Window::themes`] for both, [`Window::theme`] for one.
@@ -34,15 +39,20 @@
 
 #![warn(missing_docs)]
 
+mod choice;
 mod field;
 mod frame;
 mod geom;
 mod headless;
+mod icons;
 mod input;
 mod layout;
+mod menu;
 mod motion;
+mod number;
 mod overlay;
 mod paint;
+mod shortcut;
 mod task;
 pub mod test;
 #[cfg(test)]
@@ -56,7 +66,9 @@ mod window;
 
 pub use frame::Words;
 pub use geom::Rect;
+pub use icons::Icon;
 pub(crate) use input::Event;
+pub use number::Number;
 pub use paint::{Image, Painter};
 pub use task::{Task, Worker};
 pub use text::{Align, Style};
@@ -64,4 +76,4 @@ pub use theme::{Color, Theme};
 pub use ui::Ui;
 pub use waker::Waker;
 pub use widgets::Item;
-pub use window::{Error, Result, Window, run};
+pub use window::{Error, Result, Window, WindowHandle, run};

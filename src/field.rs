@@ -1,22 +1,35 @@
 //! Text fields of one line and of several. The cursor, the selection and
 //! letters of several code points are handled by the editor of parley.
 
-use crate::layout::Gap;
+use crate::layout::{Gap, hash};
 use crate::motion::Part;
 use crate::text::Text;
 use crate::ui::{Id, Kind, Pointer};
 use crate::{
-    Event, Rect, Style, Theme, Ui,
+    Event, Icon, Rect, Style, Theme, Ui,
     test::{Key, Mods},
 };
 use accesskit::{Action, ActionData, NodeId, Role, TextDirection, TextPosition, TextSelection};
 use parley::{Affinity, Cursor, Generation, OverflowWrap, PlainEditor, PlainEditorDriver, StyleProperty};
 use std::{ops::Range, rc::Rc, time::Duration};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Sort {
+    Line,
+    /// Several lines.
+    Tall,
+    Search,
+    Password,
+    Number,
+}
+
 pub(crate) struct Field {
     editor: PlainEditor<()>,
+    sort: Sort,
     /// Several lines.
     tall: bool,
+    /// The password can be read.
+    shown: bool,
     /// Width of the lines in pixels, when there are several.
     width: f32,
     /// Pixels that are out of view at the left, when there is one line.
@@ -51,6 +64,8 @@ const PAUSE: Duration = Duration::from_secs(2);
 const SPACE: [char; 2] = [' ', '\n'];
 /// Between the border and the text, when there are several lines.
 const PAD: f32 = 12.0;
+/// Width of a letter of a password, in points.
+const DOT: f32 = 10.0;
 
 impl Field {
     /// The font of another theme.
@@ -99,20 +114,22 @@ impl Field {
 }
 
 /// Without control characters, and with one kind of line break or none.
-fn clean(text: &str, tall: bool) -> String {
+fn clean(text: &str, sort: Sort) -> String {
+    let tall = sort == Sort::Tall;
     let breaks = |s: &str, to| s.replace("\r\n", to).replace(['\r', '\n'], to);
     let text = match tall {
         true => breaks(text, "\n"),
         false => breaks(text.trim_end_matches(['\r', '\n']), " ").replace('\t', " "),
     };
-    text.chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect()
+    let number = |c: &char| sort != Sort::Number || c.is_ascii_digit() || "+-., ".contains(*c);
+    text.chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).filter(number).collect()
 }
 
 impl Ui {
     /// One line of text, with its name above it. Changes `value` itself, and
     /// is true when it was just changed.
     pub fn text_field(&mut self, name: &str, value: &mut String) -> bool {
-        self.any_field(name, value, false)
+        self.any_field(name, value, Sort::Line).0
     }
 
     /// Text of several lines, 120 points high unless [`Ui::height`] says
@@ -120,12 +137,98 @@ impl Ui {
     /// leaves the field. Changes `value` itself, and is true when it was just
     /// changed.
     pub fn text_area(&mut self, name: &str, value: &mut String) -> bool {
-        self.any_field(name, value, true)
+        self.any_field(name, value, Sort::Tall).0
     }
 
-    fn any_field(&mut self, name: &str, value: &mut String, tall: bool) -> bool {
-        self.begin(Gap::Block, None);
-        let hint = self.now.hint.take().unwrap_or_default();
+    /// A field that shows dots instead of its text, with a button to show it.
+    /// What is hidden cannot be copied, and a screen reader never gets it.
+    /// Changes `value` itself, and is true when it was just changed.
+    pub fn password(&mut self, name: &str, value: &mut String) -> bool {
+        let (changed, r) = self.any_field(name, value, Sort::Password);
+        let Some(id) = self.nodes.last().map(|n| n.0) else { return changed };
+        let shown = self.fields.get(&id).is_some_and(|f| f.shown);
+        let word = if shown { &self.words.hide } else { &self.words.show }.clone();
+        let icon = if shown { Icon::EYE_OFF } else { Icon::EYE };
+        let w = if self.theme.pixel { 40.0 } else { 30.0 };
+        let place = Rect::new(r.right() - 2.0 - w, r.y, w, r.h);
+        if self.inner_button((id, 0), &word, icon, place, true)
+            && let Some(f) = self.fields.get_mut(&id)
+        {
+            f.shown = !shown;
+        }
+        changed
+    }
+
+    /// A field to search or filter with. Its name is inside it while it is
+    /// empty. Its button or Escape makes it empty. Changes `value` itself, and
+    /// is true when it was just changed.
+    pub fn search(&mut self, name: &str, value: &mut String) -> bool {
+        let (mut changed, r) = self.any_field(name, value, Sort::Search);
+        let Some(id) = self.nodes.last().map(|n| n.0) else { return changed };
+        if value.is_empty() {
+            return changed;
+        }
+        let word = self.words.clear.clone();
+        let w = if self.theme.pixel { 40.0 } else { 30.0 };
+        let place = Rect::new(r.right() - 2.0 - w, r.y, w, r.h);
+        let escape = self.takes_keys(id) && matches!(self.event, Some(Event::Key { key: Key::Escape, .. }));
+        if self.inner_button((id, 0), &word, Icon::CLOSE, place, false) || escape {
+            self.event = None;
+            value.clear();
+            changed = true;
+        }
+        changed
+    }
+
+    /// A button in a field. `stop` is for one that Tab has to reach, because
+    /// no key of the field does the same. `n` tells several apart.
+    pub(crate) fn inner_button(
+        &mut self,
+        (field, n): (Id, usize),
+        name: &str,
+        icon: Icon,
+        r: Rect,
+        stop: bool,
+    ) -> bool {
+        let t = self.theme.clone();
+        let id = NodeId(hash((field.0, "button", n)).max(2));
+        // The field keeps the keys.
+        self.spot(id, r, Some(if stop { id } else { field }), Pointer::Hand);
+        if stop {
+            self.focusable(id, r, Kind::Button);
+        }
+        let pressed = self.activated(id);
+        let face = match t.pixel {
+            true => r.inset(6.0),
+            false => Rect::new(r.x + 1.0, r.y + 4.0, r.w - 2.0, r.h - 8.0),
+        };
+        let color = if t.pixel {
+            if self.hover == Some(id) { t.accent } else { t.dim }
+        } else {
+            let (hover, press) = self.touch(id);
+            let fill = t.card.with(t.text, 0.07 * hover + 0.08 * press);
+            if fill != t.card {
+                self.paint.round(face, t.small_radius, None, fill);
+            }
+            t.dim.with(t.text, hover)
+        };
+        let color = if self.disabled { color.with(t.card, 0.55) } else { color };
+        self.paint.icon(icon, Rect { y: r.y + (r.h - 16.0) / 2.0, h: 16.0, ..r }, color);
+        if self.shows_focus(id) {
+            self.paint.round(face, t.small_radius, Some(2.0), t.focus);
+        }
+        let mut node = self.node(Role::Button, name, face);
+        if self.disabled {
+            node.set_disabled();
+        } else {
+            node.add_action(Action::Click);
+        }
+        self.add_node(id, node);
+        pressed
+    }
+
+    /// The name above a field.
+    pub(crate) fn field_label(&mut self, name: &str) {
         let t = self.theme.clone();
         let label = self.take(26.0);
         let bold = match t.pixel {
@@ -136,18 +239,68 @@ impl Ui {
             }
         };
         self.paint.text(name, Rect { h: 20.0, ..label }, bold);
+    }
+
+    /// The box of a field. `on` while it is in use.
+    pub(crate) fn field_box(&mut self, id: Id, r: Rect, on: bool) {
+        let t = self.theme.clone();
+        if t.pixel {
+            self.paint.fill(r, t.back);
+            self.paint.frame(r, 1.0, if on { t.accent } else { t.border });
+        } else {
+            let (hover, _) = self.touch(id);
+            let focus = self.glide(id, Part::Focus, if on { 1.0 } else { 0.0 }, 120);
+            // A soft edge of light around the one that gets the keys.
+            self.paint.wash(r.inset(-3.0), t.radius + 3.0, t.tint, focus);
+            self.paint.round(r, t.radius, None, t.card);
+            let hair = self.paint.hair();
+            let line = t.border.with(t.text, 0.3 * hover).with(t.accent, focus);
+            self.paint.round(r, t.radius, Some(hair), line);
+        }
+    }
+
+    pub(crate) fn field_ring(&mut self, id: Id, r: Rect) {
+        if self.theme.pixel {
+            self.ring(id, r);
+        } else if self.shows_focus(id) {
+            self.paint.round(r, self.theme.radius, Some(2.0), self.theme.focus);
+        }
+    }
+
+    /// Gives true when `value` was just changed, and the place of the box.
+    pub(crate) fn any_field(&mut self, name: &str, value: &mut String, sort: Sort) -> (bool, Rect) {
+        let tall = sort == Sort::Tall;
+        self.begin(Gap::Block, None);
+        let hint = self.now.hint.take();
+        let hint = hint.unwrap_or_else(|| if sort == Sort::Search { name } else { "" }.to_owned());
+        let t = self.theme.clone();
+        if sort != Sort::Search {
+            self.field_label(name);
+        }
         let id = self.id("field", name);
         let h = if tall { self.height_of(id, 120.0) } else { t.button_height };
         let r = self.take(h);
         self.focusable(id, r, Kind::Other);
         self.spot(id, r, Some(id), Pointer::Text);
+        self.shortcut_focus(id);
         let pad = if t.pixel { 14.0 } else { 11.0 };
-        let inner = Rect::new(r.x + pad, r.y, (r.w - 2.0 * pad).max(1.0), r.h);
+        let mut inner = Rect::new(r.x + pad, r.y, r.w - 2.0 * pad, r.h);
+        // Room for a sign at the left and buttons at the right.
+        let button = if t.pixel { 36.0 } else { 28.0 };
+        let (left, right) = match sort {
+            Sort::Search => (24.0, button),
+            Sort::Password => (0.0, button),
+            Sort::Number => (0.0, 2.0 * button - 4.0),
+            _ => (0.0, 0.0),
+        };
+        (inner.x, inner.w) = (inner.x + left, (inner.w - left - right).max(1.0));
 
         let mut field = self.fields.remove(&id).unwrap_or_else(|| {
             let mut new = Field {
                 editor: PlainEditor::new(t.text_size),
+                sort,
                 tall,
+                shown: false,
                 width: 0.0,
                 scroll: 0.0,
                 undo: vec![],
@@ -228,8 +381,12 @@ impl Ui {
             *value = field.editor.text().to_string();
         }
         self.draw_field(id, name, r, inner, &mut field, &hint, show);
+        if sort == Sort::Search {
+            let color = if self.disabled { t.dim.with(self.behind, 0.55) } else { t.dim };
+            self.paint.icon(Icon::SEARCH, Rect::new(inner.x - left - 2.0, r.y, 16.0, r.h), color);
+        }
         self.fields.insert(id, field);
-        changed
+        (changed, r)
     }
 
     /// True for undo and false for redo, when that was pressed here.
@@ -273,16 +430,21 @@ impl Ui {
             // There is one line, so any height in it will do.
             false => field.editor.try_layout().map_or(1.0, |l| l.height() / 2.0),
         };
-        let tall = field.tall;
+        let (tall, sort) = (field.tall, field.sort);
         let focused = self.takes_keys(id);
+        // Between the dots.
+        let dot = field.hidden().then(|| field.byte_at((x / (DOT * self.paint.scale)).round() as usize));
         let Some(event) = self.event.take() else { return };
         match &event {
             Event::Press { clicks } if self.pressed == Some(id) => self.drive(field, |d| {
                 // Text of the input method that is not ready stays.
                 d.finish_compose();
-                match clicks {
-                    1 => d.move_to_point(x, y),
-                    2 => {
+                match (clicks, dot) {
+                    (1, Some(at)) => d.move_to_byte(at),
+                    // Where words begin is also hidden.
+                    (_, Some(_)) => d.select_all(),
+                    (1, _) => d.move_to_point(x, y),
+                    (2, _) => {
                         d.select_word_at_point(x, y);
                         // Beside the end of a line, the last word and not
                         // the line break.
@@ -297,11 +459,15 @@ impl Ui {
                 }
             }),
             Event::Move(..) if self.pressed == Some(id) => {
-                self.drive(field, |d| d.extend_selection_to_point(x, y));
+                let from = field.editor.raw_selection().anchor().index();
+                self.drive(field, |d| match dot {
+                    Some(at) => d.select_byte_range(from, at),
+                    None => d.extend_selection_to_point(x, y),
+                });
             }
             Event::Text(s) if focused => self.drive(field, |d| {
                 d.clear_compose();
-                insert(d, s, tall);
+                insert(d, s, sort);
             }),
             Event::Preedit(s, at) if focused => self.drive(field, |d| {
                 if s.is_empty() {
@@ -322,10 +488,10 @@ impl Ui {
                     d.clear_compose();
                     d.select_all();
                     d.delete_selection();
-                    insert(d, s, tall);
+                    insert(d, s, sort);
                 }),
                 (Action::ReplaceSelectedText, Some(ActionData::Value(s))) => {
-                    self.drive(field, |d| insert(d, s, tall));
+                    self.drive(field, |d| insert(d, s, sort));
                 }
                 (Action::SetTextSelection, Some(ActionData::SetTextSelection(s))) => {
                     let lines = field.lines();
@@ -347,13 +513,19 @@ impl Ui {
 
     /// False when the key is not for a text field.
     fn edit_key(&mut self, field: &mut Field, key: Key, mods: Mods, page: f32) -> bool {
-        let tall = field.tall;
+        let (tall, sort) = (field.tall, field.sort);
         let selected = field.editor.selected_text().map(str::to_owned);
         if let Key::Char(c) = key {
-            if !mods.command || mods.alt {
+            if mods.command && mods.alt {
                 return false;
             }
+            // The text itself comes as another event. So no shortcut gets a
+            // letter that is typed.
+            if !mods.command {
+                return true;
+            }
             match (c, selected) {
+                ('c' | 'x', _) if field.hidden() || mods.shift => return field.hidden(),
                 ('a', _) => self.drive(field, |d| d.select_all()),
                 ('c', Some(s)) => self.clipboard.set(&s),
                 ('x', Some(s)) => {
@@ -362,12 +534,32 @@ impl Ui {
                 }
                 ('v', _) => {
                     let s = self.clipboard.get();
-                    self.drive(field, |d| insert(d, &s, tall));
+                    self.drive(field, |d| insert(d, &s, sort));
                 }
+                // With nothing selected they are still for text.
+                ('c' | 'x', None) => {}
                 _ => return false,
             }
             return true;
         }
+        // Where words begin is also hidden.
+        let hidden = field.hidden() && mods.word;
+        if hidden && selected.is_none() && matches!(key, Key::Backspace | Key::Delete) {
+            self.drive(field, |d| {
+                if key == Key::Backspace {
+                    d.select_to_text_start()
+                } else {
+                    d.select_to_text_end()
+                }
+                d.delete_selection();
+            });
+            return true;
+        }
+        let key = match key {
+            Key::Left if hidden => Key::Home,
+            Key::Right if hidden => Key::End,
+            _ => key,
+        };
         if key == Key::Backspace && !mods.word && selected.is_none() {
             // The editor would take half of a flag or of a boxed digit.
             let at = field.editor.raw_selection().focus().index();
@@ -401,7 +593,7 @@ impl Ui {
                 return true;
             }
             if key == Key::Enter && !mods.command && !mods.alt {
-                self.drive(field, |d| insert(d, "\n", true));
+                self.drive(field, |d| insert(d, "\n", sort));
                 return true;
             }
         }
@@ -465,6 +657,7 @@ impl Ui {
         let t = self.theme.clone();
         let focused = self.has_focus(id);
         let s = self.paint.scale;
+        let dots = field.dots();
         let Some(layout) = field.editor.try_layout() else { return };
         let content = layout.height() / s + 2.0 * PAD;
         if field.tall {
@@ -473,25 +666,17 @@ impl Ui {
             self.scroll_to(id, y);
         } else {
             // Keep the cursor in view, and no empty space at the end.
-            let caret = field.editor.cursor_geometry(0.0).map_or(0.0, |c| c.x0 as f32);
+            let mut caret = field.editor.cursor_geometry(0.0).map_or(0.0, |c| c.x0 as f32);
+            let mut full = layout.full_width();
+            if let Some(d) = &dots {
+                (caret, full) = (d.focus as f32 * DOT * s, d.count as f32 * DOT * s);
+            }
             let room = inner.w * s - 2.0;
-            let most = (layout.full_width() - room).max(0.0);
+            let most = (full - room).max(0.0);
             field.scroll = field.scroll.min(most).min(caret).max(caret - room).max(0.0);
         }
 
-        if t.pixel {
-            self.paint.fill(r, t.back);
-            self.paint.frame(r, 1.0, if focused { t.accent } else { t.border });
-        } else {
-            let (hover, _) = self.touch(id);
-            let focus = self.glide(id, Part::Focus, if focused { 1.0 } else { 0.0 }, 120);
-            // A soft edge of light around the one that gets the keys.
-            self.paint.wash(r.inset(-3.0), t.radius + 3.0, t.tint, focus);
-            self.paint.round(r, t.radius, None, t.card);
-            let hair = self.paint.hair();
-            let line = t.border.with(t.text, 0.3 * hover).with(t.accent, focus);
-            self.paint.round(r, t.radius, Some(hair), line);
-        }
+        self.field_box(id, r, focused);
         let outside = field.tall.then(|| self.begin_region(id, r, PAD));
         let editor = &field.editor;
         let clip = if field.tall { inner.inset(-2.0).intersect(r.inset(2.0)) } else { inner.inset(-2.0) };
@@ -501,7 +686,15 @@ impl Ui {
             let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
             Rect::new((x + b.x0 as f32) / s, (y + b.y0 as f32) / s, w / s, h / s)
         };
-        if focused {
+        let caret = editor.cursor_geometry(0.0).map(place).map(|c| match &dots {
+            Some(d) => Rect { x: x / s + d.focus as f32 * DOT, ..c },
+            None => c,
+        });
+        if let (true, Some(d), Some(c)) = (focused, &dots, caret) {
+            let (from, to) = (d.anchor.min(d.focus), d.anchor.max(d.focus));
+            let place = Rect { x: x / s + from as f32 * DOT, w: (to - from) as f32 * DOT, ..c };
+            self.paint.fill(place, t.selection);
+        } else if focused {
             for (b, _) in editor.selection_geometry() {
                 self.paint.fill(place(b), t.selection);
             }
@@ -513,9 +706,21 @@ impl Ui {
                 false => self.paint.text(hint, inner, style),
             }
         }
-        self.paint.layout(layout, editor.raw_text(), x, y, t.text);
+        match &dots {
+            Some(d) => {
+                for i in 0..d.count {
+                    let left = x / s + i as f32 * DOT + 2.0;
+                    if left > inner.right() {
+                        break;
+                    }
+                    let dot = Rect::new(left, r.y + (r.h - 6.0) / 2.0, 6.0, 6.0);
+                    self.paint.round(dot, t.radius.min(3.0), None, t.text);
+                }
+            }
+            None => self.paint.layout(layout, editor.raw_text(), x, y, t.text),
+        }
         // Text of the input method that is not ready has a line under it.
-        if let Some(part) = editor.raw_compose() {
+        if let Some(part) = editor.raw_compose().as_ref().filter(|_| dots.is_none()) {
             let end = |i, side| Cursor::from_byte_index(layout, i, side);
             let part = parley::Selection::new(
                 end(part.start, Affinity::Downstream),
@@ -528,13 +733,16 @@ impl Ui {
         }
         if focused {
             // It does not blink, so a window at rest does nothing.
-            if let Some(c) = editor.cursor_geometry(0.0).map(place) {
+            if let Some(c) = caret {
                 self.paint.fill(Rect { w: 1.5, ..c }, t.accent);
                 if show && let Some(region) = self.region.filter(|_| field.tall) {
                     self.show = Some((c, region));
                 }
             }
-            self.ime = Some(place(editor.ime_cursor_area()).intersect(self.window()));
+            // An input method would show what is hidden.
+            if field.sort != Sort::Password {
+                self.ime = Some(place(editor.ime_cursor_area()).intersect(self.window()));
+            }
         }
         self.paint.set_clip(self.clip);
 
@@ -543,11 +751,7 @@ impl Ui {
             self.end_region(outside, content);
         }
         self.close_node();
-        if t.pixel {
-            self.ring(id, r);
-        } else if self.shows_focus(id) {
-            self.paint.round(r, t.radius, Some(2.0), t.focus);
-        }
+        self.field_ring(id, r);
     }
 
     /// The field, with a part for every line in it. Leaves the node open.
@@ -559,9 +763,21 @@ impl Ui {
 
         let actions =
             [Action::Focus, Action::SetValue, Action::SetTextSelection, Action::ReplaceSelectedText];
-        let role = if field.tall { Role::MultilineTextInput } else { Role::TextInput };
+        let role = match field.sort {
+            Sort::Line => Role::TextInput,
+            Sort::Tall => Role::MultilineTextInput,
+            Sort::Search => Role::SearchInput,
+            Sort::Password => Role::PasswordInput,
+            Sort::Number => Role::SpinButton,
+        };
+        let secret = field.sort == Sort::Password;
+        let masked = |text: &str, letters: usize| match secret {
+            true => "\u{2022}".repeat(letters),
+            false => text.to_owned(),
+        };
         let mut node = self.widget(role, name, r, &actions);
-        node.set_value(editor.raw_text());
+        let count = lines.iter().map(|l| l.letters.len()).sum();
+        node.set_value(masked(editor.raw_text(), count));
         if !hint.is_empty() {
             node.set_placeholder(hint);
         }
@@ -583,15 +799,22 @@ impl Ui {
                 false => inner,
             };
             let mut run = self.node(Role::TextRun, "", place);
-            run.set_value(&editor.raw_text()[line.range.clone()]);
-            run.set_text_direction(TextDirection::LeftToRight);
             let letters = &line.letters;
-            let lengths = letters.iter().map(|l| u8::try_from(l.end - l.start).unwrap_or(u8::MAX));
+            run.set_value(masked(&editor.raw_text()[line.range.clone()], letters.len()));
+            run.set_text_direction(TextDirection::LeftToRight);
+            // A dot has three bytes.
+            let size = |l: &Letter| if secret { 3 } else { l.end - l.start };
+            let lengths = letters.iter().map(|l| u8::try_from(size(l)).unwrap_or(u8::MAX));
             run.set_character_lengths(lengths.collect::<Vec<_>>());
-            let places = letters.iter().map(|l| (left + l.x) / s - inner.x);
+            let hidden = field.hidden();
+            let places = letters.iter().enumerate().map(|(i, l)| {
+                let x = if hidden { i as f32 * DOT * s } else { l.x };
+                (left + x) / s - inner.x
+            });
             run.set_character_positions(places.collect::<Vec<_>>());
-            run.set_character_widths(letters.iter().map(|l| l.w / s).collect::<Vec<_>>());
-            let words = letters.iter().enumerate().filter(|(_, l)| l.word);
+            let wide = |l: &Letter| if hidden { DOT } else { l.w / s };
+            run.set_character_widths(letters.iter().map(wide).collect::<Vec<_>>());
+            let words = letters.iter().enumerate().filter(|(_, l)| l.word && !secret);
             run.set_word_starts(words.filter_map(|(i, _)| u8::try_from(i).ok()).collect::<Vec<_>>());
             self.add_node(run_id(id, i), run);
         }
@@ -603,11 +826,18 @@ fn run_id(field: Id, line: usize) -> Id {
     NodeId((field.0 ^ (1 << 63)).wrapping_add(line as u64))
 }
 
-fn insert(d: &mut PlainEditorDriver<'_, ()>, text: &str, tall: bool) {
-    let text = clean(text, tall);
+fn insert(d: &mut PlainEditorDriver<'_, ()>, text: &str, sort: Sort) {
+    let text = clean(text, sort);
     if !text.is_empty() {
         d.insert_or_replace_selection(&text);
     }
+}
+
+/// A hidden password: how many dots, and which ones are selected.
+struct Dots {
+    count: usize,
+    anchor: usize,
+    focus: usize,
 }
 
 /// A line as it is drawn, with its line break. `y` and `h` are in pixels.
@@ -628,6 +858,31 @@ struct Letter {
 }
 
 impl Field {
+    fn hidden(&self) -> bool {
+        self.sort == Sort::Password && !self.shown
+    }
+
+    /// Where a letter begins in the text.
+    fn byte_at(&mut self, letter: usize) -> usize {
+        let lines = self.lines();
+        let found = lines.iter().flat_map(|l| &l.letters).nth(letter);
+        found.map_or(self.editor.raw_text().len(), |l| l.start)
+    }
+
+    fn dots(&mut self) -> Option<Dots> {
+        if !self.hidden() {
+            return None;
+        }
+        let lines = self.lines();
+        let before = |byte| lines.iter().flat_map(|l| &l.letters).filter(|l| l.start < byte).count();
+        let s = self.editor.raw_selection();
+        Some(Dots {
+            count: before(usize::MAX),
+            anchor: before(s.anchor().index()),
+            focus: before(s.focus().index()),
+        })
+    }
+
     /// Made again only when the text or its place changed.
     fn lines(&mut self) -> Rc<Vec<Line>> {
         let now = self.editor.generation();

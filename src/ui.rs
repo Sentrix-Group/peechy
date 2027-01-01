@@ -4,12 +4,17 @@
 use crate::field::Field;
 use crate::frame::Buttons;
 use crate::layout::{Extra, Flow, Gap, Page, hash};
+use crate::menu::{Lines, Menu};
 use crate::motion::{Glide, Part};
-use crate::overlay::{Lines, Menu, Tip, TipText};
-use crate::{Color, Event, Image, Painter, Rect, Theme, Waker, Window, Words, test::Key};
+use crate::overlay::{Tip, TipText};
+use crate::{
+    Color, Event, Image, Painter, Rect, Theme, Waker, Window, Words,
+    test::{Key, Mods},
+};
 use accesskit::{Action, ActionData, Affine, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 /// A widget, known by its kind, its name and what it is in.
@@ -22,6 +27,11 @@ pub(crate) const STEP: f32 = 48.0;
 pub(crate) const FADE: f32 = 44.0;
 /// The edge of the window that changes its size.
 const EDGE: f32 = 5.0;
+
+/// 0 and 1 are not for widgets.
+fn same_name(id: u64, n: u32) -> Id {
+    NodeId(hash((id, n)).max(2))
+}
 
 /// What a screen asks of its window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,6 +213,8 @@ pub struct Ui {
     pub(crate) next: Extra,
     pub(crate) now: Extra,
     pub(crate) lines: Option<Lines>,
+    /// A key that no widget wanted, for the shortcuts.
+    pub(crate) hotkey: Option<(Key, Mods)>,
     /// A list here is a menu of the window, without a box around it.
     pub(crate) in_side: bool,
     /// The width of a side that goes up beside the title bar.
@@ -223,7 +235,15 @@ pub struct Ui {
     pub(crate) region: Option<usize>,
     pub(crate) nodes: Vec<(Id, Node)>,
     pub(crate) open: Vec<(Id, Node)>,
-    seen: HashMap<u64, u32>,
+    /// How many widgets have the same name, and that name.
+    seen: HashMap<u64, (u32, Name)>,
+    seen_before: HashMap<u64, (u32, Name)>,
+    /// What was said about it.
+    pub(crate) said: Vec<String>,
+    /// What a number field shows while it has the focus, and its number.
+    pub(crate) drafts: HashMap<Id, (String, f64)>,
+    /// What is left of the wheel, when it was less than a step.
+    pub(crate) wheel: f32,
     files: Vec<PathBuf>,
     pub(crate) tip_text: Option<TipText>,
     /// What has to come into view, and the region it is in.
@@ -231,12 +251,16 @@ pub struct Ui {
     pub(crate) title: Option<Rect>,
 
     // For the window.
+    pub(crate) real: Option<Rc<winit::window::Window>>,
     waker: Waker,
     pub(crate) commands: Vec<Command>,
     /// When to draw again, on the clock of `time`.
     pub(crate) wake: Option<Duration>,
     pub(crate) ime: Option<Rect>,
 }
+
+/// Only known in a debug build.
+type Name = Option<String>;
 
 pub(crate) type Screen<'a> = &'a mut dyn FnMut(&mut Ui);
 
@@ -251,6 +275,7 @@ impl Ui {
         Self {
             paint: Painter::new(&theme),
             behind: theme.back,
+            real: None,
             waker,
             theme,
             themes,
@@ -301,6 +326,7 @@ impl Ui {
             next: Extra::default(),
             now: Extra::default(),
             lines: None,
+            hotkey: None,
             in_side: false,
             side_title: None,
             disabled: false,
@@ -316,6 +342,10 @@ impl Ui {
             nodes: Vec::new(),
             open: Vec::new(),
             seen: HashMap::new(),
+            seen_before: HashMap::new(),
+            said: Vec::new(),
+            drafts: HashMap::new(),
+            wheel: 0.0,
             files: Vec::new(),
             tip_text: None,
             show: None,
@@ -442,14 +472,46 @@ impl Ui {
 
     // ---- For widgets -----------------------------------------------------
 
+    fn name_hash(&self, kind: &str, name: &str, key: Option<u64>) -> u64 {
+        let name = if key.is_some() { "" } else { name };
+        hash((self.open.last().map(|(id, _)| id.0), self.scope, kind, key, name))
+    }
+
+    /// What `id` will give to the next widget.
+    pub(crate) fn peek_id(&self, kind: &str, name: &str) -> Id {
+        let id = self.name_hash(kind, name, self.next.key);
+        same_name(id, self.seen.get(&id).map_or(0, |s| s.0) + 1)
+    }
+
     pub(crate) fn id(&mut self, kind: &str, name: &str) -> Id {
         let key = self.now.key.take();
-        let name = if key.is_some() { "" } else { name };
-        let id = hash((self.open.last().map(|(id, _)| id.0), self.scope, kind, key, name));
-        let n = self.seen.entry(id).or_default();
-        *n += 1;
-        // 0 and 1 are not for widgets.
-        NodeId(hash((id, *n)).max(2))
+        let id = self.name_hash(kind, name, key);
+        let n = self
+            .seen
+            .entry(id)
+            .or_insert_with(|| (0, cfg!(debug_assertions).then(|| format!("{kind} {name:?}"))));
+        n.0 += 1;
+        same_name(id, n.0)
+    }
+
+    /// Widgets with the same name are counted. When one goes away, the next
+    /// one is taken for it. Nothing can know which one it was, so a debug
+    /// build says it when the focus was there.
+    fn check_names(&mut self) {
+        for (id, (was, name)) in &self.seen_before {
+            let is = self.seen.get(id).map_or(0, |s| s.0);
+            let Some(name) = name.as_ref().filter(|_| is != *was && is > 0 && is.max(*was) > 1) else {
+                continue;
+            };
+            if (1..=*was).any(|n| self.focus == Some(same_name(*id, n))) && !self.said.contains(name) {
+                eprintln!(
+                    "peechy: there were {was} widgets called {name} in one place and now there are {is}. \
+                     The focus may be on the wrong one. Put each in its own ui.scope(key, ..), \
+                     with a key that stays with it."
+                );
+                self.said.push(name.clone());
+            }
+        }
     }
 
     /// False behind a dialog, and for what is disabled.
@@ -475,6 +537,9 @@ impl Ui {
             }
         } else {
             actions.iter().for_each(|a| n.add_action(*a));
+        }
+        if let Some(s) = self.now.shortcut.take() {
+            n.set_keyboard_shortcut(self.shown(Some(s)));
         }
         n
     }
@@ -538,7 +603,12 @@ impl Ui {
     /// The widget was clicked, or Enter or Space was pressed on it, or a
     /// screen reader asked for it.
     pub(crate) fn activated(&mut self, id: Id) -> bool {
-        self.live() && self.always_activated(id)
+        let yes = self.live() && self.always_activated(id);
+        if !yes && self.shortcut_hit() {
+            self.tap(id);
+            return true;
+        }
+        yes
     }
 
     /// Also works behind a dialog, for the buttons of the window.
@@ -637,6 +707,7 @@ impl Ui {
     pub(crate) fn event(&mut self, event: Event, screen: Screen) -> bool {
         match &event {
             Event::Move(..) | Event::Leave => {
+                let old_pointer = self.pointer;
                 self.pointer = match event {
                     Event::Move(x, y) => Some((x, y)),
                     _ => None,
@@ -645,10 +716,13 @@ impl Ui {
                 self.hover = self.spot_at_pointer().map(|s| s.id);
                 // Nothing to do, unless a selection is being dragged.
                 let first = !std::mem::replace(&mut self.pointing, true);
+                if let Some(m) = &mut self.menu {
+                    m.came_from = old_pointer;
+                }
                 if self.hover != old
                     && let Some(m) = &mut self.menu
                 {
-                    m.point_at(self.hover);
+                    m.point_at(self.hover, self.pointer);
                 }
                 if self.pressed.is_none() {
                     return self.hover != old || first;
@@ -659,7 +733,7 @@ impl Ui {
                 self.entered = false;
                 self.pointing = true;
                 if let Some(m) = &self.menu
-                    && !self.pointer.is_some_and(|p| m.rect.contains(p))
+                    && !self.pointer.is_some_and(|p| m.covers(p))
                 {
                     // Only closes the menu.
                     self.menu = None;
@@ -731,6 +805,13 @@ impl Ui {
         self.paint.on = false;
         self.pass(Some(event), screen);
         let left = self.event.take();
+        if let Some(Event::Key { key, mods, repeat: false }) = left {
+            self.hotkey = Some((key, mods));
+            self.pass(None, screen);
+            if self.hotkey.take().is_none() {
+                return true;
+            }
+        }
         if released {
             self.pressed = None;
             self.grab = None;
@@ -819,6 +900,8 @@ impl Ui {
             let new = self.wanted().clone();
             if !new.same_font(&self.theme) {
                 self.paint.text = crate::text::Text::new(&new);
+                self.paint.hard = new.pixel;
+                self.paint.clear_icons();
                 self.fields.values_mut().for_each(|f| f.restyle(&self.paint.text, &new));
             }
             self.theme = new;
@@ -843,7 +926,6 @@ impl Ui {
         self.regions.clear();
         self.nodes.clear();
         self.open.clear();
-        self.seen.clear();
         self.tip_text = None;
         self.show = None;
         if let Some(m) = &mut self.menu {
@@ -867,7 +949,12 @@ impl Ui {
             self.close_node();
         }
 
+        if cfg!(debug_assertions) {
+            self.check_names();
+        }
+        self.seen_before = std::mem::take(&mut self.seen);
         let seen = &self.nodes;
+        self.drafts.retain(|id, _| seen.iter().any(|(n, _)| n == id));
         self.fields.retain(|id, _| seen.iter().any(|(n, _)| n == id));
         let regions = &self.regions;
         self.scroll.retain(|id, _| regions.iter().any(|r| r.id == *id));
