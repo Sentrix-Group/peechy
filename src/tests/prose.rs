@@ -39,6 +39,76 @@ fn a_hostile_text_does_not_stop_the_window() {
     }
 }
 
+fn area(s: &mut String, ui: &mut Ui) {
+    ui.text_area("Notes", s);
+}
+
+/// Pasted, and then changed at both ends.
+#[test]
+fn a_hostile_text_does_not_stop_a_field() {
+    let notes = "Picked the lower rows before noon.\n\nThe ladder needs a new step.\n".repeat(15_000);
+    let texts = [
+        notes,
+        "x".repeat(900_000),
+        "\n".repeat(300_000),
+        "e".to_owned() + &"\u{301}".repeat(200_000),
+        "\u{1f351}a".repeat(70_000),
+        "\u{202e}a".repeat(100_000),
+        "سلام الخوخ ".repeat(10_000),
+    ];
+    for text in texts {
+        for line in [false, true] {
+            let start = Instant::now();
+            let name: String = text.chars().take(10).collect();
+            let screen =
+                if line { |s: &mut String, ui: &mut Ui| _ = ui.text_field("Notes", s) } else { area };
+            let mut t = Test::themed(400.0, 300.0, Theme::light(), String::new(), screen);
+            t.key(Key::Tab, NONE);
+            t.ui.set_clipboard(&text);
+            t.key(Key::Char('v'), CTRL);
+            let most = if line { 4096 } else { 1_000_000 };
+            let whole = if line { text.trim_end_matches('\n') } else { &text };
+            assert_eq!(t.s.chars().count(), whole.chars().count().min(most));
+            let pasted = t.s.clone();
+            t.key(Key::Backspace, NONE);
+            t.event(Event::Text("a".into()));
+            t.key(Key::Home, CTRL);
+            t.event(Event::Text("b".into()));
+            for key in [Key::PageDown, Key::Up, Key::End, Key::Right, Key::Delete, Key::Enter] {
+                t.key(key, NONE);
+            }
+            for _ in 0..12 {
+                t.key(Key::Char('z'), CTRL);
+            }
+            assert!(t.s.is_empty(), "{name:?} {line}");
+            for _ in 0..12 {
+                t.key(Key::Char('y'), CTRL);
+            }
+            assert!(t.s.len() + 20 > pasted.len());
+            assert!(start.elapsed() < Duration::from_secs(40), "{name:?} {line} took {:?}", start.elapsed());
+        }
+    }
+}
+
+#[test]
+fn a_screen_reader_follows_the_cursor_in_a_long_text() {
+    let mut t = Test::themed(400.0, 300.0, Theme::light(), "Dry until Friday.\n".repeat(10_000), area);
+    t.key(Key::Tab, NONE);
+    for (key, mods) in [(Key::Home, CTRL), (Key::Down, NONE), (Key::End, CTRL), (Key::Up, NONE)] {
+        t.key(key, mods);
+        t.key(Key::Home, NONE);
+        t.key(Key::End, SHIFT);
+        assert_eq!(heard(&t), if (key, mods) == (Key::End, CTRL) { "" } else { "Dry until Friday." });
+        // Only what is near.
+        assert!(t.ui.tree().nodes.len() < 1000);
+    }
+    t.key(Key::Home, CTRL);
+    t.key(Key::End, Mods { shift: true, ..CTRL });
+    // It hears both ends, and the value of the field has all of it.
+    assert!(heard(&t).starts_with("Dry until"));
+    assert_eq!(t.node("Notes").value(), Some(t.s.as_str()));
+}
+
 #[test]
 fn an_address_does_not_end_a_line_after_its_slashes() {
     let text = "Our new stand is on https://example.com/harbour-hall for now";

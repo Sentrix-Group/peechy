@@ -162,6 +162,9 @@ impl Window {
 
     /// Always this theme. Without it the window is light or dark, as the
     /// system says.
+    ///
+    /// On a Mac the theme from here also says who draws the frame: the system,
+    /// or the pixel theme itself. That stays while the window is open.
     pub fn theme(self, theme: Theme) -> Self {
         Self { theme: Some(theme), ..self }
     }
@@ -268,6 +271,13 @@ struct App<F> {
     error: Option<Error>,
 }
 
+/// On a Mac the system draws round corners, a shadow and the real buttons over
+/// our title bar. The pixel theme has a frame of its own. With `false` here
+/// every theme has that, with buttons that we draw.
+fn native(theme: &Theme) -> bool {
+    cfg!(target_os = "macos") && !theme.pixel
+}
+
 impl<F: FnMut(&mut Ui)> App<F> {
     fn open(&mut self, events: &ActiveEventLoop) -> Result {
         let ((w, h), (min_w, min_h)) = self.sizes;
@@ -277,12 +287,13 @@ impl<F: FnMut(&mut Ui)> App<F> {
         let (place, _) = fit(old, (min_w, min_h), first, &screens(events), cfg!(windows));
         let icon = self.ui.icon.as_ref().and_then(crate::Image::square);
         let icon = icon.and_then(|(n, data)| winit::window::Icon::from_rgba(data, n, n).ok());
+        self.ui.native = native(self.ui.theme());
         // Not visible yet: accesskit needs that, and it avoids a white flash.
         let look = winit::window::Window::default_attributes()
             .with_title(&self.name)
             .with_inner_size(LogicalSize::new(place.w, place.h))
             .with_min_inner_size(LogicalSize::new(min_w, min_h))
-            .with_decorations(false)
+            .with_decorations(self.ui.native)
             .with_maximized(place.maximized)
             .with_window_icon(icon.clone())
             .with_visible(false);
@@ -294,6 +305,12 @@ impl<F: FnMut(&mut Ui)> App<F> {
         let look = {
             use winit::platform::windows::WindowAttributesExtWindows;
             look.with_undecorated_shadow(true).with_taskbar_icon(icon)
+        };
+        #[cfg(target_os = "macos")]
+        let look = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            let on = self.ui.native;
+            look.with_titlebar_transparent(on).with_title_hidden(on).with_fullsize_content_view(on)
         };
         let window = Rc::new(events.create_window(look).map_err(error)?);
         let access = accesskit_winit::Adapter::with_event_loop_proxy(events, &window, self.proxy.clone());
@@ -339,7 +356,8 @@ impl<F: FnMut(&mut Ui)> App<F> {
             return Ok(());
         };
         // A Mac changes the frame for a moment to find this out, and then the
-        // release of a click gets lost. There we only remember what we did.
+        // release of a click gets lost. There we only remember what we did, and
+        // `zoomed` what the system did.
         if !cfg!(target_os = "macos") && !self.ui.hidden {
             self.ui.maximized = o.window.is_maximized();
         }
@@ -372,6 +390,14 @@ impl<F: FnMut(&mut Ui)> App<F> {
             Pointer::Edge(e) => direction(e).into(),
         });
         Ok(())
+    }
+
+    /// With the frame of a Mac the system also makes the window large. Full
+    /// screen counts, so that the place from before is remembered.
+    fn zoomed(&mut self) {
+        if let Some(o) = self.open.as_ref().filter(|_| self.ui.native) {
+            self.ui.maximized = o.window.fullscreen().is_some() || o.window.is_maximized();
+        }
     }
 
     /// A new picture, when somebody can see it.
@@ -640,6 +666,9 @@ impl<F: FnMut(&mut Ui)> ApplicationHandler<Outside> for App<F> {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::CloseRequested) {
+            self.zoomed();
+        }
         let Some(o) = &mut self.open else { return };
         o.access.process_event(&o.window, &event);
         let scale = o.window.scale_factor();

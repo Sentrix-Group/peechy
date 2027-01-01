@@ -68,7 +68,7 @@ fn turns(c: char) -> bool {
 }
 
 /// A screen reader hears what is selected in a block of at most so many bytes.
-const SPOKEN: usize = 100_000;
+pub(crate) const SPOKEN: usize = 100_000;
 
 /// A longer address is not a link, and after so many links the rest of a text
 /// has none. Texts can come from strangers, and every picture looks for them.

@@ -9,6 +9,31 @@ const MAC: bool = cfg!(target_os = "macos");
 
 const CITIES: [&str; 6] = ["Ambon", "Bandung", "Bogor", "Medan", "Solo", "Surabaya"];
 
+#[test]
+fn a_field_takes_only_so_many_characters() {
+    let mut t = Test::new((String::new(), String::from("Surabaya")), |s: &mut (String, String), ui| {
+        ui.max_length(5).text_field("City", &mut s.0);
+        // The app gave this one more, and that stays.
+        ui.max_length(5).text_area("Old", &mut s.1);
+    });
+    t.click("City");
+    t.write("Ambon city");
+    assert_eq!(t.state.0, "Ambon");
+    t.key(Key::Char('a'), CTRL);
+    t.set_clipboard("Sol\u{1f351}\u{1f351}\u{1f351}");
+    t.key(Key::Char('v'), CTRL);
+    assert_eq!(t.state.0, "Sol\u{1f351}\u{1f351}");
+    t.click("Old");
+    t.key(Key::End, CTRL);
+    t.write("x");
+    assert_eq!(t.state.1, "Surabaya");
+    for _ in 0..4 {
+        t.key(Key::Backspace, NONE);
+    }
+    t.write("xyz");
+    assert_eq!(t.state.1, "Surax");
+}
+
 // ---- Boxes and circles ---------------------------------------------------
 
 #[test]

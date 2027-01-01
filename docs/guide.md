@@ -224,6 +224,10 @@ peechy opens nothing itself. It only gives addresses that begin with `https://`,
 A very long text costs time once, when it is first shown: about half a second for a
 megabyte. When such texts can come in, show only a part.
 
+Fields are careful with what is pasted. One of one line takes 4096 characters and a
+text area a million, and the rest is left out. `ui.max_length(50).text_field(..)` sets
+another limit. Typing stays quick in a long text area.
+
 ## A small real app
 
 A shopping list. It keeps its lines and the place of its window in two files, and

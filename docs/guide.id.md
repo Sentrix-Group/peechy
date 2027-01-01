@@ -227,6 +227,10 @@ Untuk membukanya di browser ada crate [open](https://docs.rs/open).
 Teks yang sangat panjang makan waktu sekali, saat pertama ditampilkan: sekitar setengah
 detik untuk satu megabyte. Kalau teks sepanjang itu bisa masuk, tampilkan sebagian saja.
 
+Teks yang ditempel juga dibatasi. Kolom satu baris menerima 4096 karakter dan area teks
+sejuta, sisanya dibuang. Batasnya bisa diganti dengan `ui.max_length(50).text_field(..)`.
+Mengetik di area teks tetap cepat walaupun isinya panjang.
+
 ## Aplikasi kecil yang utuh
 
 Daftar belanja. Isi daftar dan letak jendelanya disimpan di dua berkas. Saat ditutup

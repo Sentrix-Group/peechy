@@ -1,5 +1,5 @@
 # Opens the demo and uses it like a person: click, type, drag, maximise, close.
-# Then a dropdown in the gallery.
+# Then a dropdown in the gallery, and a spinner that is minimised.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @'
@@ -12,6 +12,8 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr w, out Box b);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr w, ref Dot d);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr w);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int how);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, UIntPtr e);
 }
@@ -161,8 +163,32 @@ foreach ($look in 'light', 'dark') {
     $looks[$look] = Part 300 60 200 60
 }
 Check ($looks.light -ne $looks.dark) 'a letter and Enter choose another look'
-# For a look at emoji and other letters with the fonts of Windows.
+# For a look at emoji and other letters with the fonts of Windows, and at the
+# icon in the task bar.
 Click 100 210
 Start-Sleep 1
 Shot '7-messages'
+
+# "Look for new ones" shows a spinner for three seconds.
+function Used {
+    $gallery.Refresh()
+    $from = $gallery.TotalProcessorTime
+    Start-Sleep 2
+    $gallery.Refresh()
+    ($gallery.TotalProcessorTime - $from).TotalMilliseconds
+}
+$wide = (Place).W
+Click 490 423
+$shown = Used
+Start-Sleep 3
+Click 490 423
+Click ($wide - 115) 22
+Start-Sleep -Milliseconds 500
+Check ([Win]::IsIconic($w)) 'the first button minimises'
+$away = Used
+Write-Host "a spinner for 2 s: $shown ms of CPU in view, $away ms minimised"
+Check ($away -le [Math]::Max(32, $shown / 2)) 'a minimised window does not draw'
+[void][Win]::ShowWindow($w, 9)
+Start-Sleep 1
+Shot '8-back'
 $gallery.Kill()

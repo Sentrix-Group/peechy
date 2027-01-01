@@ -144,6 +144,9 @@ pub struct Ui {
     pub(crate) frame: bool,
     size: (f32, f32),
     pub(crate) maximized: bool,
+    /// The system draws the corners and the buttons of the window, over our
+    /// title bar. It also handles a double click there and the edges.
+    pub(crate) native: bool,
     /// Nobody can see it until the app shows it again.
     pub(crate) hidden: bool,
     /// Where it is when it is not maximised, and where it went just now.
@@ -286,6 +289,7 @@ impl Ui {
             still: false,
             glides: HashMap::new(),
             buttons: Buttons::of_system(),
+            native: false,
             name,
             icon,
             words,
@@ -843,8 +847,11 @@ impl Ui {
                 self.pressed = spot.map(|s| s.0);
                 match spot {
                     None if self.in_title() => {
-                        let drag = *clicks < 2;
-                        self.commands.push(if drag { Command::Drag } else { Command::Maximize });
+                        match *clicks < 2 {
+                            true => self.commands.push(Command::Drag),
+                            false if self.native => {}
+                            false => self.commands.push(Command::Maximize),
+                        }
                         return false;
                     }
                     // The buttons of the window leave the focus alone.
@@ -1031,7 +1038,7 @@ impl Ui {
                 self.paint.text = crate::text::Text::new(&new);
                 self.paint.hard = new.pixel;
                 self.paint.clear_icons();
-                self.fields.values_mut().for_each(|f| f.restyle(&self.paint.text, &new));
+                self.fields.values_mut().for_each(|f| f.editor.stale = true);
             }
             self.theme = new;
         }
@@ -1198,7 +1205,7 @@ impl Ui {
     /// The edge of the window under the pointer. Only with our own title bar.
     fn edge(&self) -> Option<Edge> {
         let (x, y) = self.pointer?;
-        if self.maximized || self.title.is_none() {
+        if self.maximized || self.native || self.title.is_none() {
             return None;
         }
         let (w, h) = self.size;

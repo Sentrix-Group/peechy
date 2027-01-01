@@ -1,19 +1,18 @@
 //! Text fields of one line and of several. The cursor, the selection and
 //! letters of several code points are handled by the editor of parley.
 
+use crate::editor::Editor;
 use crate::layout::{Gap, hash};
 use crate::motion::Part;
-use crate::text::Text;
+use crate::prose::SPOKEN;
 use crate::ui::{Id, Kind, Pointer};
 use crate::{
-    Event, Icon, Rect, Style, Theme, Ui,
+    Event, Icon, Rect, Style, Ui,
     test::{Key, Mods},
 };
 use accesskit::{Action, ActionData, Node, NodeId, Role, TextDirection, TextPosition, TextSelection};
-use parley::{
-    Affinity, Cursor, FontVariations, Generation, OverflowWrap, PlainEditor, PlainEditorDriver, StyleProperty,
-};
-use std::{ops::Range, rc::Rc, time::Duration};
+use parley::Cursor;
+use std::{ops::Range, time::Duration};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Sort {
@@ -26,14 +25,12 @@ pub(crate) enum Sort {
 }
 
 pub(crate) struct Field {
-    editor: PlainEditor<()>,
+    pub editor: Editor,
     sort: Sort,
     /// Several lines.
     tall: bool,
     /// The password can be read.
     shown: bool,
-    /// Width of the lines in pixels, when there are several.
-    width: f32,
     /// Pixels that are out of view at the left, when there is one line.
     scroll: f32,
     undo: Vec<Step>,
@@ -43,8 +40,8 @@ pub(crate) struct Field {
     last: Option<(Change, usize, Duration)>,
     /// From before the input method began.
     composing: Option<Step>,
-    /// The letters, and the text they were made from.
-    lines: Option<(Generation, Rc<Vec<Line>>)>,
+    /// It takes no more characters than this.
+    most: usize,
 }
 
 /// What undo brings back: the text, and both ends of the selection.
@@ -58,6 +55,9 @@ enum Change {
     Other,
 }
 
+/// What fits in a field unless the app says something else.
+const LINE: usize = 4096;
+const AREA: usize = 1_000_000;
 /// How many steps a field remembers, and how many bytes in them.
 const STEPS: usize = 200;
 const BYTES: usize = 16 << 20;
@@ -70,21 +70,9 @@ const PAD: f32 = 12.0;
 const DOT: f32 = 10.0;
 
 impl Field {
-    /// The font of another theme.
-    pub fn restyle(&mut self, text: &Text, theme: &Theme) {
-        let styles = self.editor.edit_styles();
-        styles.insert(StyleProperty::FontFamily(text.family()));
-        styles.insert(StyleProperty::FontSize(theme.text_size));
-        let optical = crate::text::optical(theme.text_size);
-        styles.insert(StyleProperty::FontVariations(FontVariations::List(optical.to_vec().into())));
-        styles.insert(text.line_height(theme.text_size));
-        // A long link also has to stay inside.
-        styles.insert(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
-    }
-
     fn step(&self) -> Step {
-        let s = self.editor.raw_selection();
-        Step(self.editor.text().to_string(), s.anchor().index(), s.focus().index())
+        let (anchor, focus) = self.editor.ends();
+        Step(self.editor.text(), anchor.0, focus.0)
     }
 
     /// Call after a change, with how it was before. Letters of one word are
@@ -140,6 +128,10 @@ impl Ui {
     /// something else. It wraps and scrolls. Enter makes a new line, and Tab
     /// leaves the field. Changes `value` itself, and is true when it was just
     /// changed.
+    ///
+    /// Typing stays quick in a long text. Only a paragraph of more than 16 kB
+    /// can look a little different: one of its lines can end early. It takes a
+    /// million characters, and [`Ui::max_length`] changes that.
     pub fn text_area(&mut self, name: &str, value: &mut String) -> bool {
         self.any_field(name, value, Sort::Tall).0
     }
@@ -299,38 +291,29 @@ impl Ui {
         };
         (inner.x, inner.w) = (inner.x + left, (inner.w - left - right).max(1.0));
 
-        let mut field = self.fields.remove(&id).unwrap_or_else(|| {
-            let mut new = Field {
-                editor: PlainEditor::new(t.text_size),
-                sort,
-                tall,
-                shown: false,
-                width: 0.0,
-                scroll: 0.0,
-                undo: vec![],
-                redo: vec![],
-                last: None,
-                composing: None,
-                lines: None,
-            };
-            new.restyle(&self.paint.text, &t);
-            new
+        let style = Style::new(t.text_size, t.text);
+        let mut field = self.fields.remove(&id).unwrap_or_else(|| Field {
+            editor: Editor::new(!tall, style),
+            sort,
+            tall,
+            shown: false,
+            scroll: 0.0,
+            undo: vec![],
+            redo: vec![],
+            last: None,
+            composing: None,
+            most: 0,
         });
-        if field.editor.get_scale() != self.paint.scale {
-            field.editor.set_scale(self.paint.scale);
-        }
-        let width = (inner.w * self.paint.scale).floor();
-        if tall && field.width != width {
-            field.width = width;
-            field.editor.set_width(Some(width));
-        }
-        if field.editor.text() != value.as_str() {
+        field.most = self.now.most.unwrap_or(if tall { AREA } else { LINE });
+        let text = &mut self.paint.text;
+        let width = tall.then(|| (inner.w * self.paint.scale).floor());
+        field.editor.fit(text, style, self.paint.scale, width);
+        if !field.editor.is(value) {
             // The app changed it, so older steps are about another text.
-            field.editor.set_text(value);
+            field.editor.set_text(text, value);
             field.undo.clear();
             field.redo.clear();
             (field.last, field.composing) = (None, None);
-            self.drive(&mut field, |d| d.move_to_text_end());
         }
         // The cursor has to come into view.
         let mut show = false;
@@ -338,16 +321,15 @@ impl Ui {
             if std::mem::take(&mut self.entered) {
                 show = true;
                 if !tall {
-                    self.drive(&mut field, |d| d.select_all());
+                    field.editor.select_all();
                 }
             }
-        } else if field.editor.is_composing() {
-            self.drive(&mut field, |d| d.clear_compose());
+        } else if field.editor.composing().is_some() {
+            field.editor.clear_compose(&mut self.paint.text);
             if let Some(before) = field.composing.take() {
                 field.remember(before, Change::Other, self.time);
             }
         }
-        self.drive(&mut field, |d| d.refresh_layout());
         let undo = self.undo_key(id);
         if let Some(back) = undo {
             self.undo(&mut field, back);
@@ -373,16 +355,16 @@ impl Ui {
             let before = field.composing.take().unwrap_or_else(|| field.step());
             self.edit(id, inner, &mut field);
             show |= self.event.is_none() && !still;
-            if field.editor.is_composing() {
+            if field.editor.composing().is_some() {
                 field.composing = Some(before);
             } else {
                 field.remember(before, change, self.time);
             }
         }
 
-        let changed = field.editor.text() != value.as_str();
+        let changed = !field.editor.is(value);
         if changed {
-            *value = field.editor.text().to_string();
+            *value = field.editor.text();
         }
         self.draw_field(id, name, r, inner, &mut field, &hint, show);
         if sort == Sort::Search {
@@ -405,7 +387,7 @@ impl Ui {
 
     fn undo(&mut self, field: &mut Field, back: bool) {
         // The input method first has to be ready.
-        if field.editor.is_composing() {
+        if field.editor.composing().is_some() {
             return;
         }
         let (from, to) = match back {
@@ -413,16 +395,11 @@ impl Ui {
             false => (&mut field.redo, &mut field.undo),
         };
         let Some(Step(text, anchor, focus)) = from.pop() else { return };
-        let s = field.editor.raw_selection();
-        to.push(Step(field.editor.text().to_string(), s.anchor().index(), s.focus().index()));
+        let (a, b) = field.editor.ends();
+        to.push(Step(field.editor.text(), a.0, b.0));
         field.last = None;
-        field.editor.set_text(&text);
-        self.drive(field, |d| d.select_byte_range(anchor, focus));
-    }
-
-    fn drive(&mut self, field: &mut Field, f: impl FnOnce(&mut PlainEditorDriver<'_, ()>)) {
-        let text = &mut self.paint.text;
-        f(&mut field.editor.driver(&mut text.fonts, &mut text.layouts));
+        field.editor.set_text(&mut self.paint.text, &text);
+        field.editor.select(anchor, focus);
     }
 
     fn edit(&mut self, id: Id, inner: Rect, field: &mut Field) {
@@ -432,82 +409,65 @@ impl Ui {
         let y = match field.tall {
             true => p.1 * self.paint.scale - top,
             // There is one line, so any height in it will do.
-            false => field.editor.try_layout().map_or(1.0, |l| l.height() / 2.0),
+            false => field.editor.height() / 2.0,
         };
-        let (tall, sort) = (field.tall, field.sort);
         let focused = self.takes_keys(id);
         // Between the dots.
         let dot = field.hidden().then(|| field.byte_at((x / (DOT * self.paint.scale)).round() as usize));
         let Some(event) = self.event.take() else { return };
+        let live = self.live();
+        let (e, text) = (&mut field.editor, &mut self.paint.text);
         match &event {
-            Event::Press { clicks } if self.pressed == Some(id) => self.drive(field, |d| {
+            Event::Press { clicks } if self.pressed == Some(id) => {
                 // Text of the input method that is not ready stays.
-                d.finish_compose();
+                e.finish_compose();
                 match (clicks, dot) {
-                    (1, Some(at)) => d.move_to_byte(at),
+                    (1, Some(at)) => e.select(at, at),
                     // Where words begin is also hidden.
-                    (_, Some(_)) => d.select_all(),
-                    (1, _) => d.move_to_point(x, y),
-                    (2, _) => {
-                        d.select_word_at_point(x, y);
-                        // Beside the end of a line, the last word and not
-                        // the line break.
-                        let range = d.editor.raw_selection().text_range();
-                        if range.start > 0 && d.editor.raw_text().get(range.clone()) == Some("\n") {
-                            d.move_to_byte(range.start);
-                            d.select_word_left();
-                        }
-                    }
-                    _ if tall => d.select_hard_line_at_point(x, y),
-                    _ => d.select_all(),
+                    (_, Some(_)) => e.select_all(),
+                    _ => e.click(*clicks, x, y),
                 }
-            }),
-            Event::Move(..) if self.pressed == Some(id) => {
-                let from = field.editor.raw_selection().anchor().index();
-                self.drive(field, |d| match dot {
-                    Some(at) => d.select_byte_range(from, at),
-                    None => d.extend_selection_to_point(x, y),
-                });
             }
-            Event::Text(s) if focused => self.drive(field, |d| {
-                d.clear_compose();
-                insert(d, s, sort);
-            }),
-            Event::Preedit(s, at) if focused => self.drive(field, |d| {
-                if s.is_empty() {
-                    d.clear_compose();
-                } else {
-                    // Without a cursor when it would be inside a letter.
-                    let ok = |i: usize| s.is_char_boundary(i);
-                    d.set_compose(s, at.filter(|&(a, b)| ok(a) && ok(b)));
-                }
-            }),
+            Event::Move(..) if self.pressed == Some(id) => match dot {
+                Some(at) => e.select(e.ends().0.0, at),
+                None => e.drag(x, y),
+            },
+            Event::Text(s) if focused => {
+                e.clear_compose(text);
+                field.insert(text, s);
+            }
+            Event::Preedit(s, _) if focused && s.is_empty() => e.clear_compose(text),
+            Event::Preedit(s, at) if focused => {
+                // Without a cursor when it would be inside a letter.
+                let ok = |i: usize| s.is_char_boundary(i);
+                e.set_compose(text, s, at.filter(|&(a, b)| ok(a) && ok(b)));
+            }
             Event::Key { key, mods, .. } if focused => {
                 if !self.edit_key(field, *key, *mods, (inner.h - 2.0 * PAD) * self.paint.scale) {
                     self.event = Some(event);
                 }
             }
-            Event::Access(r) if r.target_node == id && self.live() => match (r.action, &r.data) {
-                (Action::SetValue, Some(ActionData::Value(s))) => self.drive(field, |d| {
-                    d.clear_compose();
-                    d.select_all();
-                    d.delete_selection();
-                    insert(d, s, sort);
-                }),
-                (Action::ReplaceSelectedText, Some(ActionData::Value(s))) => {
-                    self.drive(field, |d| insert(d, s, sort));
+            Event::Access(r) if r.target_node == id && live => match (r.action, &r.data) {
+                (Action::SetValue, Some(ActionData::Value(s))) => {
+                    e.clear_compose(text);
+                    e.select_all();
+                    e.insert(text, "");
+                    field.insert(text, s);
                 }
+                (Action::ReplaceSelectedText, Some(ActionData::Value(s))) => field.insert(text, s),
                 (Action::SetTextSelection, Some(ActionData::SetTextSelection(s))) => {
-                    let lines = field.lines();
-                    let end = field.editor.raw_text().len();
+                    let (pieces, end) = (e.pieces(), e.raw().len());
                     let at = |p: TextPosition| {
-                        let line = usize::try_from(p.node.0.wrapping_sub(run_id(id, 0).0)).ok();
-                        let line = line.and_then(|i| lines.get(i));
+                        let line =
+                            usize::try_from(p.node.0.wrapping_sub(run_id(id, 0).0)).unwrap_or(usize::MAX);
+                        let piece = &pieces[pieces.partition_point(|p| p.first <= line).max(1) - 1];
+                        let line = piece.lines().get(line - piece.first);
                         line.map_or(end, |l| {
-                            l.letters.get(p.character_index).map_or(l.range.end, |l| l.start)
+                            piece.start + l.letters.get(p.character_index).map_or(l.range.end, |l| l.start)
                         })
                     };
-                    self.drive(field, |d| d.select_byte_range(at(s.anchor), at(s.focus)));
+                    let (from, to) = (at(s.anchor), at(s.focus));
+                    e.select(from, to);
                 }
                 _ => self.event = Some(event),
             },
@@ -517,8 +477,10 @@ impl Ui {
 
     /// False when the key is not for a text field.
     fn edit_key(&mut self, field: &mut Field, key: Key, mods: Mods, page: f32) -> bool {
-        let (tall, sort) = (field.tall, field.sort);
-        let selected = field.editor.selected_text().map(str::to_owned);
+        let tall = field.tall;
+        let (hidden, text) = (field.hidden(), &mut self.paint.text);
+        let e = &mut field.editor;
+        let selected = e.selected().map(str::to_owned);
         if let Key::Char(c) = key {
             if mods.command && mods.alt {
                 return false;
@@ -529,12 +491,12 @@ impl Ui {
                 return true;
             }
             match (c, selected) {
-                ('c' | 'x', _) if field.hidden() || mods.shift => return field.hidden(),
-                ('a', _) => self.drive(field, |d| d.select_all()),
+                ('c' | 'x', _) if hidden || mods.shift => return hidden,
+                ('a', _) => e.select_all(),
                 ('c', Some(s)) => self.clipboard.set(&s),
                 ('x', Some(s)) => {
                     self.clipboard.set(&s);
-                    self.drive(field, |d| d.delete_selection());
+                    e.insert(text, "");
                 }
                 ('v', _) => {
                     let s = self.clipboard.get();
@@ -542,7 +504,7 @@ impl Ui {
                     if s.is_empty() {
                         return false;
                     }
-                    self.drive(field, |d| insert(d, &s, sort));
+                    field.insert(text, &s);
                 }
                 // With nothing selected they are still for text.
                 ('c' | 'x', None) => {}
@@ -550,17 +512,13 @@ impl Ui {
             }
             return true;
         }
+        let end = e.raw().len();
+        let (at, other) = (e.ends().1.0, e.ends().0.0);
         // Where words begin is also hidden.
-        let hidden = field.hidden() && mods.word;
+        let hidden = hidden && mods.word;
         if hidden && selected.is_none() && matches!(key, Key::Backspace | Key::Delete) {
-            self.drive(field, |d| {
-                if key == Key::Backspace {
-                    d.select_to_text_start()
-                } else {
-                    d.select_to_text_end()
-                }
-                d.delete_selection();
-            });
+            e.select(at, if key == Key::Backspace { 0 } else { end });
+            e.insert(text, "");
             return true;
         }
         let key = match key {
@@ -568,77 +526,35 @@ impl Ui {
             Key::Right if hidden => Key::End,
             _ => key,
         };
-        if key == Key::Backspace && !mods.word && selected.is_none() {
-            // The editor would take half of a flag or of a boxed digit.
-            let at = field.editor.raw_selection().focus().index();
-            let half = |c| matches!(c, '\u{1f1e6}'..='\u{1f1ff}' | '\u{20e3}');
-            if field.editor.raw_text()[..at].ends_with(half)
-                && let lines = field.lines()
-                && let Some(l) = lines.iter().flat_map(|l| &l.letters).find(|l| l.end == at)
-            {
-                self.drive(field, |d| {
-                    d.select_byte_range(l.start, l.end);
-                    d.delete_selection();
-                });
-                return true;
-            }
-        }
-        if tall {
-            // Lines that fit in the field.
-            let page = field.editor.try_layout().map_or(1.0, |l| page * l.len() as f32 / l.height());
-            let page = (page as isize - 1).max(1);
-            let lines = match key {
-                Key::Up => -1,
-                Key::Down => 1,
-                Key::PageUp => -page,
-                Key::PageDown => page,
-                _ => 0,
-            };
-            if lines != 0 {
-                let Some(layout) = field.editor.try_layout() else { return true };
-                let new = field.editor.raw_selection().move_lines(layout, lines, mods.shift);
-                self.drive(field, |d| d.set_selection(new));
-                return true;
-            }
-            if key == Key::Enter && !mods.command && !mods.alt {
-                self.drive(field, |d| insert(d, "\n", sort));
-                return true;
-            }
-        }
+        // Lines that fit in the field.
+        let lines = e.pieces().iter().map(|p| p.count).sum::<usize>() as f32;
+        let page = ((page * lines / e.height()) as isize - 1).max(1);
         // Without Shift an arrow first goes to the end of a selection.
-        let range = selected.map(|_| field.editor.raw_selection().text_range());
-        let mut known = true;
-        self.drive(field, |d| match (key, mods.word, mods.shift) {
-            (Key::Left, false, false) => match range {
-                Some(r) => d.move_to_byte(r.start),
-                None => d.move_left(),
-            },
-            (Key::Right, false, false) => match range {
-                Some(r) => d.move_to_byte(r.end),
-                None => d.move_right(),
-            },
-            (Key::Left, false, true) => d.select_left(),
-            (Key::Left, true, false) => d.move_word_left(),
-            (Key::Left, true, true) => d.select_word_left(),
-            (Key::Right, false, true) => d.select_right(),
-            (Key::Right, true, false) => d.move_word_right(),
-            (Key::Right, true, true) => d.select_word_right(),
-            (Key::Home, false, false) if tall => d.move_to_line_start(),
-            (Key::Home, false, true) if tall => d.select_to_line_start(),
-            (Key::End, false, false) if tall => d.move_to_line_end(),
-            (Key::End, false, true) if tall => d.select_to_line_end(),
-            (Key::Home, _, false) => d.move_to_text_start(),
-            (Key::Home, _, true) => d.select_to_text_start(),
-            (Key::End, _, false) => d.move_to_text_end(),
-            (Key::End, _, true) => d.select_to_text_end(),
-            (Key::Backspace, false, _) => d.backdelete(),
-            (Key::Backspace, true, _) => d.backdelete_word(),
-            (Key::Delete, false, _) => d.delete(),
-            (Key::Delete, true, _) => d.delete_word(),
+        let range = selected.filter(|_| !mods.shift && !mods.word).map(|_| e.selection());
+        let to = |e: &mut Editor, at| e.select(if mods.shift { other } else { at }, at);
+        match (key, mods.word) {
+            (Key::Up, _) if tall => e.go_lines(-1, mods.shift),
+            (Key::Down, _) if tall => e.go_lines(1, mods.shift),
+            (Key::PageUp, _) if tall => e.go_lines(-page, mods.shift),
+            (Key::PageDown, _) if tall => e.go_lines(page, mods.shift),
+            (Key::Enter, _) if tall && !mods.command && !mods.alt => field.insert(text, "\n"),
+            (Key::Left, _) if let Some(r) = range => e.select(r.start, r.start),
+            (Key::Right, _) if let Some(r) = range => e.select(r.end, r.end),
+            (Key::Left, false) => e.go(Cursor::previous_visual, mods.shift),
+            (Key::Left, true) => e.go(Cursor::previous_visual_word, mods.shift),
+            (Key::Right, false) => e.go(Cursor::next_visual, mods.shift),
+            (Key::Right, true) => e.go(Cursor::next_visual_word, mods.shift),
+            (Key::Home | Key::End, false) if tall => e.go_edge(key == Key::End, mods.shift),
+            (Key::Home, _) => to(e, 0),
+            (Key::End, _) => to(e, end),
+            (Key::Backspace, false) => e.backspace(text),
+            (Key::Backspace, true) => e.delete(text, Cursor::previous_logical_word),
+            (Key::Delete, false) => e.delete(text, next_letter),
+            (Key::Delete, true) => e.delete(text, Cursor::next_logical_word),
             // Space also comes as text.
-            _ => known = key == Key::Space,
-        });
-        known
+            _ => return key == Key::Space,
+        }
+        true
     }
 
     /// Where the text begins in the window, in pixels.
@@ -647,7 +563,7 @@ impl Ui {
         if field.tall {
             return (inner.x * s, ((inner.y + PAD - self.scroll_of(id)) * s).round());
         }
-        let middle = field.editor.try_layout().map_or(0.0, |l| self.paint.text.middle(l));
+        let middle = self.paint.text.middle(&field.editor.pieces()[0].layout);
         (inner.x * s - field.scroll, ((inner.y + inner.h / 2.0) * s - middle).round())
     }
 
@@ -667,16 +583,15 @@ impl Ui {
         let focused = self.has_focus(id) || (self.active && self.menu_of(id));
         let s = self.paint.scale;
         let dots = field.dots();
-        let Some(layout) = field.editor.try_layout() else { return };
-        let content = layout.height() / s + 2.0 * PAD;
+        let content = field.editor.height() / s + 2.0 * PAD;
         if field.tall {
             // The app may have made the text shorter.
             let y = self.scroll_of(id).min((content - r.h).max(0.0));
             self.scroll_to(id, y);
         } else {
             // Keep the cursor in view, and no empty space at the end.
-            let mut caret = field.editor.cursor_geometry(0.0).map_or(0.0, |c| c.x0 as f32);
-            let mut full = layout.full_width();
+            let mut caret = field.editor.cursor().map_or(0.0, |c| c.x0 as f32);
+            let mut full = field.editor.pieces()[0].layout.full_width();
             if let Some(d) = &dots {
                 (caret, full) = (d.focus as f32 * DOT * s, d.count as f32 * DOT * s);
             }
@@ -691,11 +606,12 @@ impl Ui {
         let clip = if field.tall { inner.inset(-2.0).intersect(r.inset(2.0)) } else { inner.inset(-2.0) };
         self.paint.set_clip(self.clip.intersect(clip));
         let (x, y) = self.origin(id, inner, field);
+        let view = r.y * s - y..r.bottom() * s - y;
         let place = |b: parley::BoundingBox| {
             let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
             Rect::new((x + b.x0 as f32) / s, (y + b.y0 as f32) / s, w / s, h / s)
         };
-        let caret = editor.cursor_geometry(0.0).map(place).map(|c| match &dots {
+        let caret = editor.cursor().map(place).map(|c| match &dots {
             Some(d) => Rect { x: x / s + d.focus as f32 * DOT, ..c },
             None => c,
         });
@@ -704,11 +620,11 @@ impl Ui {
             let place = Rect { x: x / s + from as f32 * DOT, w: (to - from) as f32 * DOT, ..c };
             self.paint.fill(place, t.selection);
         } else if focused {
-            for (b, _) in editor.selection_geometry() {
+            for b in editor.boxes(editor.selection(), view.clone()) {
                 self.paint.fill(place(b), t.selection);
             }
         }
-        if editor.raw_text().is_empty() {
+        if editor.raw().is_empty() {
             let style = Style::new(t.text_size, t.dim);
             match field.tall {
                 true => _ = self.paint.paragraph(hint, inner.x, y / s, inner.w, style),
@@ -726,16 +642,15 @@ impl Ui {
                     self.paint.round(dot, t.radius.min(3.0), None, t.text);
                 }
             }
-            None => self.paint.layout(layout, editor.raw_text(), x, y, t.text),
+            None => {
+                for p in editor.seen(view.clone()) {
+                    self.paint.layout(&p.layout, &editor.raw()[p.range()], x, y + p.y, t.text);
+                }
+            }
         }
         // Text of the input method that is not ready has a line under it.
-        if let Some(part) = editor.raw_compose().as_ref().filter(|_| dots.is_none()) {
-            let end = |i, side| Cursor::from_byte_index(layout, i, side);
-            let part = parley::Selection::new(
-                end(part.start, Affinity::Downstream),
-                end(part.end, Affinity::Upstream),
-            );
-            for (b, _) in part.geometry(layout) {
+        if let Some(part) = editor.composing().filter(|_| dots.is_none()) {
+            for b in editor.boxes(part, view.clone()) {
                 let b = place(b);
                 self.paint.fill(Rect::new(b.x, b.bottom() - 1.0, b.w, 1.0), t.accent);
             }
@@ -750,7 +665,7 @@ impl Ui {
             }
             // An input method would show what is hidden.
             if field.sort != Sort::Password && self.has_focus(id) {
-                self.ime = Some(place(editor.ime_cursor_area()).intersect(self.window()));
+                self.ime = Some(place(editor.ime_area(view)).intersect(self.window()));
             }
         }
         self.paint.set_clip(self.clip);
@@ -761,13 +676,12 @@ impl Ui {
         }
         self.close_node();
         self.field_ring(id, r);
-        let some = field.editor.selected_text().is_some() && !field.hidden();
-        self.text_menu(id, true, some, !field.editor.raw_text().is_empty());
+        let some = field.editor.selected().is_some() && !field.hidden();
+        self.text_menu(id, true, some, !field.editor.raw().is_empty());
     }
 
     /// The field, with a part for every line in it. Leaves the node open.
     fn field_node(&mut self, id: Id, name: &str, r: Rect, inner: Rect, field: &mut Field, hint: &str) {
-        let lines = field.lines();
         let (left, top) = self.origin(id, inner, field);
         let s = self.paint.scale;
         let editor = &field.editor;
@@ -782,31 +696,39 @@ impl Ui {
             Sort::Number => Role::SpinButton,
         };
         let secret = field.sort == Sort::Password;
-        let masked = |text: &str, letters: usize| match secret {
-            true => "\u{2022}".repeat(letters),
-            false => text.to_owned(),
-        };
         let mut node = self.widget(role, name, r, &actions);
-        let count = lines.iter().map(|l| l.letters.len()).sum();
-        node.set_value(masked(editor.raw_text(), count));
+        node.set_value(match secret {
+            true => "\u{2022}".repeat(field.letters().count()),
+            false => editor.raw().to_owned(),
+        });
         if !hint.is_empty() {
             node.set_placeholder(hint);
         }
-        let at = |byte: usize| position(id, 0, &lines, byte);
-        let selection = editor.raw_selection();
-        node.set_text_selection(TextSelection {
-            anchor: at(selection.anchor().index()),
-            focus: at(selection.focus().index()),
-        });
+        let (anchor, focus) = editor.ends();
+        let ends = [anchor, focus].map(|s| (editor.piece_of(s), s.0));
+        let [anchor, focus] = ends.map(|(p, at)| position(id, p.first, p.lines(), at - p.start));
+        node.set_text_selection(TextSelection { anchor, focus });
         self.open_node(id, node);
 
-        for (i, line) in lines.iter().enumerate() {
-            let place = match field.tall {
-                true => Rect::new(inner.x, (top + line.y) / s, inner.w, line.h / s),
-                false => inner,
-            };
-            let run = self.text_run(line, editor.raw_text(), place, left, (secret, field.hidden()));
-            self.add_node(run_id(id, i), run);
+        // Of a very long text only what is in view or selected.
+        let view = r.y * s - top..r.bottom() * s - top;
+        let near = match editor.raw().len() > SPOKEN {
+            true => editor.seen(view).as_ptr_range(),
+            false => editor.pieces().as_ptr_range(),
+        };
+        for p in editor.pieces() {
+            if !near.contains(&std::ptr::from_ref(p)) && !ends.iter().any(|e| std::ptr::eq(e.0, p)) {
+                continue;
+            }
+            for (i, line) in p.lines().iter().enumerate() {
+                let place = match field.tall {
+                    true => Rect::new(inner.x, (top + p.y + line.y) / s, inner.w, line.h / s),
+                    false => inner,
+                };
+                let text = &editor.raw()[p.range()];
+                let run = self.text_run(line, text, place, left, (secret, field.hidden()));
+                self.add_node(run_id(id, p.first + i), run);
+            }
         }
     }
 
@@ -860,11 +782,10 @@ pub(crate) fn position(id: Id, first: usize, lines: &[Line], byte: usize) -> Tex
     TextPosition { node: run_id(id, first + i), character_index: letters.partition_point(|l| l.start < byte) }
 }
 
-fn insert(d: &mut PlainEditorDriver<'_, ()>, text: &str, sort: Sort) {
-    let text = clean(text, sort);
-    if !text.is_empty() {
-        d.insert_or_replace_selection(&text);
-    }
+/// Over one letter.
+fn next_letter(at: &Cursor, layout: &parley::Layout<()>) -> Cursor {
+    let next = at.logical_clusters(layout)[1].map(|c| c.text_range().end);
+    next.map_or(*at, |end| Cursor::from_byte_index(layout, end, parley::Affinity::Downstream))
 }
 
 /// A hidden password: how many dots, and which ones are selected.
@@ -896,58 +817,53 @@ impl Field {
         self.sort == Sort::Password && !self.shown
     }
 
+    /// Puts it in place of what is selected, as much as fits.
+    fn insert(&mut self, t: &mut crate::text::Text, text: &str) {
+        let text = clean(text, self.sort);
+        let e = &mut self.editor;
+        let used = e.raw().chars().count() - e.raw()[e.selection()].chars().count();
+        let end = text.char_indices().nth(self.most.saturating_sub(used)).map_or(text.len(), |c| c.0);
+        if end > 0 {
+            e.insert(t, &text[..end]);
+        }
+    }
+
+    /// Of a field with one line.
+    fn letters(&self) -> impl Iterator<Item = &Letter> {
+        self.editor.pieces()[0].lines().iter().flat_map(|l| &l.letters)
+    }
+
     /// Where a letter begins in the text.
-    fn byte_at(&mut self, letter: usize) -> usize {
-        let lines = self.lines();
-        let found = lines.iter().flat_map(|l| &l.letters).nth(letter);
-        found.map_or(self.editor.raw_text().len(), |l| l.start)
+    fn byte_at(&self, letter: usize) -> usize {
+        self.letters().nth(letter).map_or(self.editor.raw().len(), |l| l.start)
     }
 
-    fn dots(&mut self) -> Option<Dots> {
-        if !self.hidden() {
-            return None;
-        }
-        let lines = self.lines();
-        let before = |byte| lines.iter().flat_map(|l| &l.letters).filter(|l| l.start < byte).count();
-        let s = self.editor.raw_selection();
-        Some(Dots {
+    fn dots(&self) -> Option<Dots> {
+        let before = |byte| self.letters().filter(|l| l.start < byte).count();
+        let (anchor, focus) = self.editor.ends();
+        self.hidden().then(|| Dots {
             count: before(usize::MAX),
-            anchor: before(s.anchor().index()),
-            focus: before(s.focus().index()),
+            anchor: before(anchor.0),
+            focus: before(focus.0),
         })
-    }
-
-    /// Made again only when the text or its place changed.
-    fn lines(&mut self) -> Rc<Vec<Line>> {
-        let now = self.editor.generation();
-        if let Some((made, lines)) = &self.lines
-            && *made == now
-        {
-            return lines.clone();
-        }
-        let lines: Rc<Vec<Line>> = Rc::new(self.editor.try_layout().map(lines_of).unwrap_or_default());
-        self.lines = Some((now, Rc::clone(&lines)));
-        lines
     }
 }
 
 /// The lines and letters of a layout.
 pub(crate) fn lines_of(layout: &parley::Layout<()>) -> Vec<Line> {
     let line = |l: parley::Line<'_, ()>| {
-        let mut letters: Vec<Letter> = l
-            .runs()
-            .flat_map(|r| r.clusters())
-            .map(|c| Letter {
-                start: c.text_range().start,
-                end: c.text_range().end,
-                x: c.visual_offset().unwrap_or(0.0),
-                w: c.advance(),
-                word: c.is_word_boundary(),
-            })
-            .filter(|l| l.end > l.start)
-            .collect();
-        letters.sort_by_key(|l| l.start);
         let m = l.metrics();
+        // From left to right, because parley looks for a place from the start.
+        let mut x = m.offset + m.inline_min_coord;
+        let mut letters = Vec::new();
+        for c in l.runs().flat_map(|r| r.visual_clusters()) {
+            let (range, w) = (c.text_range(), c.advance());
+            if !range.is_empty() {
+                letters.push(Letter { start: range.start, end: range.end, x, w, word: c.is_word_boundary() });
+            }
+            x += w;
+        }
+        letters.sort_by_key(|l| l.start);
         Line {
             range: l.text_range(),
             y: m.block_min_coord,

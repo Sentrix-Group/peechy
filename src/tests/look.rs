@@ -296,6 +296,22 @@ fn the_buttons_of_the_window_are_where_the_system_has_them() {
     assert_eq!(x(&make(Buttons::Mac, Theme::pixel()), "Close"), 454.0);
     mac.click("Two");
     assert_eq!(mac.s, 1);
+    // With the real ones there are none of ours, and their place is free.
+    let mut real = make(Buttons::Mac, Theme::light());
+    real.ui.ui.native = true;
+    real.draw();
+    assert!(!real.ui.tree().nodes.iter().any(|n| n.1.label() == Some("Close")));
+    let first = |t: &Test<_>| t.ui.tree().nodes.iter().find(|n| n.1.role() == Role::Tab).unwrap().1.bounds();
+    assert_eq!(first(&real), first(&mac));
+    for (clicks, commands) in [(1, &[crate::ui::Command::Drag][..]), (2, &[])] {
+        real.event(Event::Move(480.0, 14.0));
+        real.event(Event::Press { clicks });
+        assert_eq!(real.ui.commands(), commands);
+        // The system sizes the window.
+        real.event(Event::Move(1.0, 150.0));
+        real.event(Event::Press { clicks: 1 });
+        assert_eq!(real.ui.commands(), []);
+    }
     mac.click("Close");
     assert_eq!(mac.ui.commands(), [crate::ui::Command::Close]);
 }

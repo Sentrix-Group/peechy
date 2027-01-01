@@ -11,7 +11,11 @@ fn main() -> peechy::Result {
     if let Some(page) = std::env::args().nth(2) {
         app.page = PAGES.iter().position(|p| p.0.eq_ignore_ascii_case(&page));
     }
-    Window::new("Orchard").size(920.0, 640.0).run(move |ui| app.screen(ui))
+    let mut window = Window::new("Orchard").size(920.0, 640.0);
+    if let Some(icon) = sign() {
+        window = window.icon(icon);
+    }
+    window.run(move |ui| app.screen(ui))
 }
 
 const PAGES: [(&str, Icon); 8] = [
@@ -517,6 +521,29 @@ impl Orchard {
 
 fn weight(kg: f32, units: usize) -> String {
     if units == 0 { format!("{kg:.1} kg") } else { format!("{:.1} lb", kg * 2.2046) }
+}
+
+/// The icon: a peach with a leaf.
+fn sign() -> Option<Image> {
+    let n = 128u32;
+    // How far a place is inside of a round shape.
+    let round = |x: f32, y: f32, r: f32| ((r - x.hypot(y)) + 0.5).clamp(0.0, 1.0);
+    let mut data = Vec::with_capacity((n * n * 4) as usize);
+    for i in 0..n * n {
+        let (x, y) = ((i % n) as f32 - 63.5, (i / n) as f32 - 63.5);
+        let (fx, fy) = (x, y - 9.0);
+        let fruit = round(fx, fy, 50.0);
+        // Where two circles meet.
+        let leaf = round(x - 32.0, y + 24.0, 34.0).min(round(x - 4.0, y + 62.0, 34.0));
+        let fold = (1.0 - (fx - 8.0 + fy * fy * 0.006).abs() / 3.5).clamp(0.0, 0.5);
+        let red = ((fx + fy * 0.5) / 80.0 + 0.45).clamp(0.0, 1.0);
+        let skin =
+            [255.0 - 45.0 * red, 176.0 - 112.0 * red, 120.0 - 26.0 * red].map(|c| c * (1.0 - 0.4 * fold));
+        let color = [0, 1, 2].map(|c| skin[c] + ([86.0, 158.0, 92.0][c] - skin[c]) * leaf);
+        data.extend(color.map(|c| c as u8));
+        data.push((fruit.max(leaf) * 255.0) as u8);
+    }
+    Image::from_rgba(n, n, &data)
 }
 
 /// A made-up photo: peaches on a table, a little different for every `n`.

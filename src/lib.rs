@@ -23,7 +23,7 @@
 //!
 //! - The name comes first and then the value: `ui.switch("Sound", &mut on)`.
 //! - What is extra goes in front: `ui.note("At night too").switch(..)`.
-//!   [`Ui::key`], [`Ui::note`], [`Ui::hint`], [`Ui::height`], [`Ui::icon`],
+//!   [`Ui::key`], [`Ui::note`], [`Ui::hint`], [`Ui::max_length`], [`Ui::height`], [`Ui::icon`],
 //!   [`Ui::shortcut`] and [`Ui::step`] work this way.
 //! - What belongs to a widget comes after it: [`Ui::tooltip`] and
 //!   [`Ui::context_menu`].
@@ -48,6 +48,7 @@ struct Guide;
 
 mod choice;
 mod clipboard;
+mod editor;
 mod emoji;
 mod field;
 mod frame;

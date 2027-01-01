@@ -5,6 +5,9 @@ use crate::ui::{Command, Kind, Pointer};
 use crate::{Align, Color, Rect, Style, Ui};
 use accesskit::{Action, Role};
 
+/// How high the system makes the title bar of a Mac. Its buttons are in the
+/// middle of that.
+const MAC_TITLE: f32 = 28.0;
 /// Below this width the title bar uses less space.
 const NARROW: f32 = 640.0;
 
@@ -125,9 +128,12 @@ impl Ui {
         self.end_page();
         let Some(r) = self.title else { return };
         if !self.named {
-            self.brand(r, true);
+            let h = if self.native { MAC_TITLE } else { r.h };
+            self.brand(Rect { h, ..r }, true);
         }
-        self.window_buttons(r);
+        if !self.native {
+            self.window_buttons(r);
+        }
         // Windows draws the edge of a window itself, and a Mac its shadow.
         if self.buttons == Buttons::Linux && !self.theme.pixel && !self.maximized {
             let t = &self.theme;
@@ -138,7 +144,7 @@ impl Ui {
 
     /// How they look with this theme.
     fn button_look(&self) -> Buttons {
-        if self.theme.pixel { Buttons::Windows } else { self.buttons }
+        if self.theme.pixel && !self.native { Buttons::Windows } else { self.buttons }
     }
 
     /// Where the title bar is free: between these.

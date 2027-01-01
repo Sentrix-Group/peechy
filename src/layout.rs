@@ -55,6 +55,7 @@ pub(crate) struct Extra {
     pub hint: Option<String>,
     pub height: Option<f32>,
     pub step: Option<f64>,
+    pub most: Option<usize>,
     /// The icon, and true when it is shown instead of the name.
     pub icon: Option<(Icon, bool)>,
     pub shortcut: Option<Shortcut>,
@@ -96,6 +97,18 @@ impl Ui {
     /// `ui.hint("Optional").text_field("City", &mut city)`.
     pub fn hint(&mut self, text: &str) -> &mut Self {
         self.next.hint = Some(text.to_owned());
+        self
+    }
+
+    /// The next text field takes at most so many characters, counted as `char`:
+    /// `ui.max_length(50).text_field("City", &mut city)`. More cannot be typed,
+    /// and what is pasted is cut. A value that the app itself made longer stays
+    /// whole.
+    ///
+    /// Without it that is 4096 in a field of one line, and a million in a
+    /// [`Ui::text_area`].
+    pub fn max_length(&mut self, characters: usize) -> &mut Self {
+        self.next.most = Some(characters);
         self
     }
 

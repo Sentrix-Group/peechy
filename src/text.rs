@@ -226,10 +226,7 @@ impl Text {
         if let Some(l) = self.ready.get(&key) {
             return l.clone();
         }
-        let mut l = self.build(text, style, scale, w);
-        if let Some(text) = without_heaps(text, &l) {
-            l = self.build(&text, style, scale, w);
-        }
+        let l = self.make(text, style, scale, w.map(|w| w * scale));
         if self.ready.len() > 1000 {
             self.ready.clear();
             self.links.clear();
@@ -254,6 +251,15 @@ impl Text {
     pub fn lines(&mut self, layout: &Rc<Layout<()>>) -> Rc<Vec<Line>> {
         let new = || (layout.clone(), Rc::new(lines_of(layout)));
         self.lines.entry(Rc::as_ptr(layout)).or_insert_with(new).1.clone()
+    }
+
+    /// The same, not kept and with `w` in pixels.
+    pub fn make(&mut self, text: &str, style: &Style, scale: f32, w: Option<f32>) -> Layout<()> {
+        let l = self.build(text, style, scale, w);
+        match without_heaps(text, &l) {
+            Some(text) => self.build(&text, style, scale, w),
+            None => l,
+        }
     }
 
     fn build(&mut self, text: &str, style: &Style, scale: f32, w: Option<f32>) -> Layout<()> {
@@ -285,7 +291,7 @@ impl Text {
             b.push(FontFamily::List(names.into()), part);
         }
         let mut l = b.build(text);
-        l.break_all_lines(w.map(|w| w * scale));
+        l.break_all_lines(w);
         l
     }
 
