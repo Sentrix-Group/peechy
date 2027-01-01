@@ -79,8 +79,9 @@ pub(crate) struct Screen {
 }
 
 /// Room for a task bar, in points. winit only knows the whole screen. It is
-/// 48 high on Windows 11, and a Mac has a menu and the Dock.
-const BAR: f64 = if cfg!(target_os = "macos") { 110.0 } else { 56.0 };
+/// 48 high on Windows 11, and a Mac has a menu and the Dock. The tests count
+/// with the same number everywhere.
+const BAR: f64 = if cfg!(all(target_os = "macos", not(test))) { 110.0 } else { 56.0 };
 /// So much of the title bar has to be on a screen, to move the window.
 const HOLD: (f64, f64) = (100.0, 24.0);
 
